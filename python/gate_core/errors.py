@@ -1,0 +1,54 @@
+"""Machine-readable failures shared by every ``gate_core`` module.
+
+The codes are the contract between the Python worker, the Node tool layer, and a
+reader of an archive: a failure is always one of these, never a bare exception
+string. They mirror the shape of ``nist_bridge``'s error codes on purpose, so one
+mental model covers both plugins.
+
+A failure is **not** a judgement. ``UNJUDGED`` is produced by :mod:`gate_core.judging`
+as a *result*, whereas the codes here are raised before any result exists.
+"""
+
+from __future__ import annotations
+
+#: No API key in the configured environment variable. Reported, never repaired.
+NO_API_KEY = "NO_API_KEY"
+#: ``typesafe_sdk`` is not importable by the interpreter running the worker.
+SDK_MISSING = "SDK_MISSING"
+#: Transport-level failure: DNS, connection, TLS, proxy.
+NETWORK = "NETWORK"
+#: The API answered 429 and the retry budget is exhausted.
+RATE_LIMITED = "RATE_LIMITED"
+#: The API did not answer within the configured deadline.
+TIMEOUT = "TIMEOUT"
+#: The API answered with something that is not the documented response shape.
+BAD_RESPONSE = "BAD_RESPONSE"
+#: The response parsed, but an answer contradicts the question that was asked.
+SCHEMA_VIOLATION = "SCHEMA_VIOLATION"
+#: The enumeration source was asked to run without a stated mass accuracy.
+PRECISION_REQUIRED = "PRECISION_REQUIRED"
+#: No candidate survived parsing or enumeration.
+NO_CANDIDATES = "NO_CANDIDATES"
+#: The input file yielded no spectrum.
+NO_SPECTRUM = "NO_SPECTRUM"
+#: The input is a shape this plugin deliberately does not attempt to read.
+UNSUPPORTED_INPUT = "UNSUPPORTED_INPUT"
+#: A configuration value is missing or unusable.
+BAD_CONFIG = "BAD_CONFIG"
+#: The request was cancelled by the caller.
+ABORTED = "ABORTED"
+#: Anything not covered above. Always accompanied by the exception type name.
+INTERNAL = "INTERNAL"
+
+
+class GateError(Exception):
+    """A failure carrying a machine-readable ``code``.
+
+    The worker turns ``code`` and ``message`` into the JSON error frame; a
+    traceback never crosses the process boundary.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message

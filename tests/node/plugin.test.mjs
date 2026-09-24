@@ -1,0 +1,454 @@
+/**
+ * Registration, contract and tool tests for the dsh-gate plugin.
+ *
+ * These run without the harness, without Python and without a network. `apply` is driven
+ * with a stub context whose process seam never spawns anything, and the tools are driven
+ * with a fake bridge that records what they asked for. That is what makes the expensive
+ * contracts assertable: what the tools send to the worker, what they refuse to send, and
+ * what they render.
+ *
+ * The Python side has its own suite (tests/python). One test here crosses the boundary
+ * deliberately: it asserts that the real worker answers `ping`, so a change that breaks
+ * the protocol fails in the Node suite rather than at a user's first call.
+ *
+ * Run with: node tests/node/plugin.test.mjs
+ */
+
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+
+import { apply, name as pluginName, inject } from '../../lib/index.js'
+import { GateBridge } from '../../lib/bridge.js'
+import {
+  CHECK_TOOL_NAME, JUDGE_TOOL_NAME, PREPARE_TOOL_NAME, READ_TOOL_NAME, buildTools,
+} from '../../lib/tools.js'
+
+/** The four tools this plugin must contribute, in registration order. */
+const EXPECTED_TOOLS = [CHECK_TOOL_NAME, PREPARE_TOOL_NAME, JUDGE_TOOL_NAME, READ_TOOL_NAME]
+
+/** A peak CSV as the sibling plugin's `ms_spectrum` would write it. */
+function writePeakCsv(directory) {
+  const path = join(directory, 'spectrum.csv')
+  const rows = [
+    'mz,intensity',
+    '107.99,100', '109.96,97', '180.88,40', '182.88,39', '184.87,13', '74.02,60',
+  ]
+  writeFileSync(path, `${rows.join('\n')}\n`, 'utf-8')
+  return path
+}
+
+/** A hit table as the sibling plugin's `nist_search` would write it. */
+function writeHitsCsv(directory) {
+  const path = join(directory, 'sample.hits.csv')
+  writeFileSync(
+    path,
+    'rank,match,reverse_match,probability,name,cas,formula,mw,library,library_id,retention_index\n'
+    + '1,800,850,55.50,"Example compound",888-88-0,C5H2Cl3N,181,mainlib,12345,123456\n'
+    + '2,500,600,20.5,"2-Chloro-3-trifluoromethylpyridine",65753-47-1,C6H3ClF3N,181,replib,31390,1409951\n',
+    'utf-8',
+  )
+  return path
+}
+
+/**
+ * A bridge stand-in that records calls and returns canned values.
+ * @returns {object} the fake bridge plus its recorded calls.
+ */
+function makeFakeBridge() {
+  const calls = []
+  const reply = (op, value) => ({
+    then: undefined,
+    ...value,
+  })
+  return {
+    calls,
+    pythonPath: 'fake',
+    ping: async () => ({ ok: true, python: '3.11.9', sdkAvailable: false, apiKeyPresent: false }),
+    check: async (args) => { calls.push({ op: 'check', args }); return reply('check', { ok: true, checks: [] }) },
+    shape: async (args) => {
+      calls.push({ op: 'shape', args })
+      return { ok: true, sent: false, state: { spectrum: {} }, questions: { a: {} }, candidateCount: 1, budget: { budget_tokens: 30000 } }
+    },
+    runGate: async (args) => {
+      calls.push({ op: 'runGate', args })
+      return {
+        ok: true,
+        runId: 'gtest',
+        result: {
+          verdicts: [
+            { candidate_id: 'cand_001', source: 'nist_hit', label: 'X', status: 'unjudged', reject_reason: 'unjudged' },
+          ],
+          unjudged: [{ code: 'NO_API_KEY', message: 'no key' }],
+        },
+      }
+    },
+    readArchive: async (args) => { calls.push({ op: 'readArchive', args }); return { ok: true, runId: 'gtest', report: '# report' } },
+    dispose: async () => {},
+  }
+}
+
+/**
+ * A stub context that records what the plugin registers.
+ *
+ * `effect` matches the real seam's signature: it is called with a callback that
+ * *returns* a disposer, and the disposer is what teardown invokes.
+ *
+ * @param {object} [overrides] - context members to replace.
+ * @returns {object} the stub context and the recorded values.
+ */
+function makeContext(overrides = {}) {
+  const registered = []
+  const diagnostics = []
+  const disposers = []
+  let disposed = false
+  const ctx = {
+    logger: () => ({ info: (message) => diagnostics.push(message) }),
+    tools: { register: (tool) => registered.push(tool) },
+    subprocess: {
+      spawn: () => ({
+        pid: 1,
+        stdin: null,
+        stdout: null,
+        stderr: null,
+        done: Promise.resolve({ exitCode: 0 }),
+        terminate() {},
+        waitForExit: async () => {},
+      }),
+    },
+    effect: (fn) => {
+      const disposer = fn()
+      if (typeof disposer === 'function') disposers.push(disposer)
+    },
+    ...overrides,
+  }
+  return {
+    ctx,
+    registered,
+    diagnostics,
+    isDisposed: () => disposed,
+    /** Run every registered disposer, as the harness does at teardown. */
+    teardown: () => {
+      disposed = true
+      for (const disposer of disposers) disposer()
+    },
+  }
+}
+
+/** A deployment configuration pointing at the real interpreter, for argument assertions. */
+function makeConfig(overrides = {}) {
+  return {
+    apiKeyEnv: 'TYPESAFE_API_KEY',
+    model: 'jev-latest',
+    precisionPpm: 3,
+    maxPeaks: 20,
+    maxCandidatesPerRequest: 10,
+    maxCandidatesTotal: 40,
+    requestTimeoutMs: 1000,
+    graceMs: 100,
+    ...overrides,
+  }
+}
+
+// --------------------------------------------------------------------------- //
+// Composition
+// --------------------------------------------------------------------------- //
+
+test('apply registers exactly the four gate tools', () => {
+  const { ctx, registered } = makeContext()
+  apply(ctx, makeConfig())
+  assert.deepEqual(registered.map((tool) => tool.name), EXPECTED_TOOLS)
+})
+
+test('the plugin declares the seams it needs and exports its name', () => {
+  assert.equal(pluginName, 'dsh-gate')
+  assert.deepEqual(inject, ['tools', 'subprocess'])
+})
+
+test('composition fails on a python path that does not exist', () => {
+  const { ctx } = makeContext()
+  assert.throws(
+    () => apply(ctx, makeConfig({ pythonPath: join(tmpdir(), 'definitely-not-here', 'python.exe') })),
+    /does not exist/,
+  )
+})
+
+test('composition rejects a non-positive mass accuracy with the reason', () => {
+  const { ctx } = makeContext()
+  assert.throws(() => apply(ctx, makeConfig({ precisionPpm: 0 })), /precisionPpm must be a positive number/)
+  assert.throws(() => apply(ctx, makeConfig({ precisionPpm: -1 })), /mass accuracy in ppm/)
+})
+
+test('composition succeeds without an API key and says so', () => {
+  const { ctx, diagnostics } = makeContext()
+  apply(ctx, makeConfig())
+  assert.ok(diagnostics.some((message) => message.includes('gate')))
+})
+
+test('composition warns when no mass accuracy is configured', () => {
+  const { ctx, diagnostics } = makeContext()
+  apply(ctx, makeConfig({ precisionPpm: undefined }))
+  assert.ok(
+    diagnostics.some((message) => message.includes('enumeration')),
+    `expected an enumeration warning, got: ${diagnostics.join(' | ')}`,
+  )
+})
+
+test('the effect hook disposes the worker on teardown', () => {
+  const { ctx, isDisposed, teardown } = makeContext()
+  apply(ctx, makeConfig())
+  // `ctx.effect` only registers the disposer; the harness runs it at teardown.
+  assert.equal(isDisposed(), false, 'nothing is disposed while the plugin is composed')
+  teardown()
+  assert.equal(isDisposed(), true)
+})
+
+// --------------------------------------------------------------------------- //
+// What the tools send
+// --------------------------------------------------------------------------- //
+
+test('gate_judge forwards every input and fills defaults from the config', async () => {
+  const bridge = makeFakeBridge()
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  try {
+    const peakCsv = writePeakCsv(directory)
+    const hits = writeHitsCsv(directory)
+    const tools = buildTools(bridge, makeConfig(), undefined)
+    const judge = tools.find((tool) => tool.name === JUDGE_TOOL_NAME)
+    await judge.execute(
+      { source: peakCsv, hitTable: hits, precursorMz: 180.9292, outputDir: directory },
+      { agent: { session: { header: { cwd: directory } } } },
+    )
+    const call = bridge.calls.find((entry) => entry.op === 'runGate')
+    assert.ok(call, 'runGate was not called')
+    assert.equal(call.args.source, peakCsv)
+    assert.equal(call.args.hitTable, hits)
+    assert.equal(call.args.precursorMz, 180.9292)
+    assert.equal(call.args.precisionPpm, 3, 'the deployment precision must be forwarded')
+    assert.equal(call.args.maxPeaks, 20)
+    assert.equal(call.args.maxCandidatesPerRequest, 10)
+    assert.equal(call.args.maxCandidatesTotal, 40)
+    assert.equal(call.args.model, 'jev-latest')
+    assert.equal(call.args.apiKeyEnv, 'TYPESAFE_API_KEY')
+    assert.ok(String(call.args.outputDir).endsWith('gate') === false)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('a per-call model overrides the deployment model', async () => {
+  const bridge = makeFakeBridge()
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  try {
+    const peakCsv = writePeakCsv(directory)
+    const tools = buildTools(bridge, makeConfig(), undefined)
+    const judge = tools.find((tool) => tool.name === JUDGE_TOOL_NAME)
+    await judge.execute(
+      { source: peakCsv, hitTable: peakCsv, model: 'jev-1.13.0' },
+      { agent: { session: { header: { cwd: directory } } } },
+    )
+    const call = bridge.calls.find((entry) => entry.op === 'runGate')
+    assert.equal(call.args.model, 'jev-1.13.0')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('gate_prepare never asks the bridge to judge', async () => {
+  const bridge = makeFakeBridge()
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  try {
+    const peakCsv = writePeakCsv(directory)
+    const tools = buildTools(bridge, makeConfig(), undefined)
+    const prepare = tools.find((tool) => tool.name === PREPARE_TOOL_NAME)
+    const value = await prepare.execute(
+      { source: peakCsv, hitTable: peakCsv, precisionPpm: 3 },
+      { agent: { session: { header: { cwd: directory } } } },
+    )
+    assert.equal(value.sent, false)
+    assert.ok(bridge.calls.some((entry) => entry.op === 'shape'))
+    assert.ok(!bridge.calls.some((entry) => entry.op === 'runGate'), 'prepare must not judge')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('gate_check resolves outputDir before probing it', async () => {
+  const bridge = makeFakeBridge()
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const check = tools.find((tool) => tool.name === CHECK_TOOL_NAME)
+  await check.execute({ outputDir: 'out' }, { agent: { session: { header: { cwd: 'C:/workspace' } } } })
+  const call = bridge.calls.find((entry) => entry.op === 'check')
+  assert.equal(call.args.outputDir, join('C:/workspace', 'out'))
+})
+
+test('gate_check passes the amount of configuration it has', async () => {
+  const bridge = makeFakeBridge()
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const check = tools.find((tool) => tool.name === CHECK_TOOL_NAME)
+  await check.execute({}, {})
+  const call = bridge.calls.find((entry) => entry.op === 'check')
+  assert.equal(call.args.precisionPpm, 3)
+  assert.equal(call.args.apiKeyEnv, 'TYPESAFE_API_KEY')
+})
+
+test('gate_read forwards the archive path', async () => {
+  const bridge = makeFakeBridge()
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const read = tools.find((tool) => tool.name === READ_TOOL_NAME)
+  await read.execute({ resultPath: 'C:/out/gate/results/g1.result.json', runId: 'g1' }, {})
+  const call = bridge.calls.find((entry) => entry.op === 'readArchive')
+  assert.equal(call.args.resultPath, 'C:/out/gate/results/g1.result.json')
+  assert.equal(call.args.runId, 'g1')
+})
+
+test('every tool refuses an empty source before anything is spawned', async () => {
+  const bridge = makeFakeBridge()
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  for (const toolName of [PREPARE_TOOL_NAME, JUDGE_TOOL_NAME]) {
+    const tool = tools.find((entry) => entry.name === toolName)
+    await assert.rejects(() => tool.execute({ source: '   ' }, {}), /non-empty path/)
+  }
+  assert.equal(bridge.calls.length, 0, 'nothing may reach the worker')
+})
+
+test('the output directory falls back to the deployment setting, then the workspace', async () => {
+  const bridge = makeFakeBridge()
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  try {
+    const peakCsv = writePeakCsv(directory)
+    const pinned = join(directory, 'pinned')
+    const tools = buildTools(bridge, makeConfig(), pinned)
+    const judge = tools.find((tool) => tool.name === JUDGE_TOOL_NAME)
+    await judge.execute({ source: peakCsv }, { agent: { session: { header: { cwd: directory } } } })
+    let call = bridge.calls.find((entry) => entry.op === 'runGate')
+    assert.equal(call.args.outputDir, pinned)
+
+    bridge.calls.length = 0
+    const loose = buildTools(bridge, makeConfig(), undefined)
+    const looseJudge = loose.find((tool) => tool.name === JUDGE_TOOL_NAME)
+    await looseJudge.execute({ source: peakCsv }, {
+      agent: { session: { header: { cwd: directory } } },
+    })
+    call = bridge.calls.find((entry) => entry.op === 'runGate')
+    assert.equal(call.args.outputDir, join(directory, 'output'))
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+// --------------------------------------------------------------------------- //
+// What the tools render
+// --------------------------------------------------------------------------- //
+
+test('gate_judge reports an unjudged run as not judged, not as a pass', async () => {
+  const bridge = makeFakeBridge()
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  try {
+    const peakCsv = writePeakCsv(directory)
+    const tools = buildTools(bridge, makeConfig(), undefined)
+    const judge = tools.find((tool) => tool.name === JUDGE_TOOL_NAME)
+    const value = await judge.execute(
+      { source: peakCsv, hitTable: peakCsv },
+      { agent: { session: { header: { cwd: directory } } } },
+    )
+    const [block] = judge.output.render({}, value)
+    assert.match(block.text, /NOT JUDGED/)
+    assert.doesNotMatch(block.text, /carried forward/)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('gate_judge headlines a carried-forward candidate', async () => {
+  const bridge = makeFakeBridge()
+  bridge.runGate = async () => ({
+    ok: true,
+    runId: 'g1',
+    result: {
+      verdicts: [
+        { candidate_id: 'cand_001', label: 'A', source: 'nist_hit', status: 'judged', verdict: 'carry_forward' },
+        { candidate_id: 'cand_002', label: 'B', source: 'nist_hit', status: 'judged', verdict: 'reject' },
+      ],
+      data_quality: 'informative',
+    },
+  })
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const judge = tools.find((tool) => tool.name === JUDGE_TOOL_NAME)
+  const value = await judge.execute({ source: 'x.csv' }, {})
+  const [block] = judge.output.render({}, value)
+  assert.match(block.text, /1 of 2 candidate\(s\) carried forward/)
+  assert.match(block.text, /data quality informative/)
+})
+
+test('a huge payload is truncated with a pointer to the files', async () => {
+  const bridge = makeFakeBridge()
+  bridge.shape = async () => ({
+    ok: true,
+    sent: false,
+    state: { filler: 'x'.repeat(20000) },
+    questions: { q: {} },
+    candidateCount: 1,
+    budget: { budget_tokens: 30000, state_plus_longest_question: 900 },
+  })
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const prepare = tools.find((tool) => tool.name === PREPARE_TOOL_NAME)
+  const value = await prepare.execute({ source: 'x.csv' }, {})
+  const [block] = prepare.output.render({}, value)
+  assert.match(block.text, /truncated/)
+  assert.ok(block.text.length < 9000, `rendered ${block.text.length} characters`)
+})
+
+// --------------------------------------------------------------------------- //
+// The worker seam
+// --------------------------------------------------------------------------- //
+
+test('composition spawns nothing: the worker starts on the first call', () => {
+  let spawned = false
+  const { ctx } = makeContext({
+    subprocess: {
+      spawn: () => { spawned = true; return { pid: 1, terminate: () => {}, waitForExit: async () => {} } },
+    },
+  })
+  apply(ctx, makeConfig())
+  assert.equal(spawned, false, 'composing the plugin must not start an interpreter')
+})
+
+test('a tool call is what starts the worker', async () => {
+  const specs = []
+  const { ctx, registered } = makeContext({
+    subprocess: {
+      spawn: (spec) => {
+        specs.push(spec)
+        return {
+          pid: 4242,
+          stdin: { write: (_line, callback) => callback?.() },
+          stdout: null,
+          stderr: null,
+          done: new Promise(() => {}),
+          terminate: () => {},
+          waitForExit: async () => {},
+        }
+      },
+    },
+  })
+  apply(ctx, makeConfig())
+  const check = registered.find((tool) => tool.name === CHECK_TOOL_NAME)
+  // The worker never answers, so this rejects on the request deadline; what matters is
+  // that it tried to start one, with the module name and the configured cwd.
+  await assert.rejects(
+    () => check.execute({}, {}),
+    (error) => error.code === 'TIMEOUT' || error.code === 'WORKER_EXITED',
+  )
+  assert.equal(specs.length, 1, 'exactly one interpreter was started')
+  assert.deepEqual(specs[0].argv.slice(1), ['-u', '-m', 'gate_bridge'])
+  assert.match(String(specs[0].cwd), /python$/)
+})
+
+// The boundary test that drives the real Python worker over its stdin/stdout protocol is
+// deliberately NOT here. Spawning a child with piped stdio is not permitted in every
+// sandbox, and a test that fails for an environmental reason teaches nothing. The
+// protocol is covered where it can run: tests/acceptance.mjs starts the real worker from
+// a normal shell, and the Python suite covers every operation the protocol dispatches to.

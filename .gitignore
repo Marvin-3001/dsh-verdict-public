@@ -1,0 +1,23 @@
+# Virtual environment: the interpreter the worker runs under.
+.venv/
+
+# Plugin output. It lands here only when a deployment pins `outputDir` into the
+# checkout; by default it goes to the calling session's workspace instead.
+output_gate/
+
+# Local scratch used while developing against real data.
+scratch/
+
+# Node
+node_modules/
+pnpm-lock.yaml
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Credentials. The API key belongs in the environment or in `.env`, never in a
+# committed file. `.env.example` is the tracked template.
+.env
+.env.*
+!.env.example

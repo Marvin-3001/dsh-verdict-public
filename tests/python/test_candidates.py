@@ -1,0 +1,273 @@
+"""Tests for the candidate sources.
+
+The rule under test is the plugin's first line of defence: a candidate can only come
+from a NIST hit table or from code enumeration, every candidate carries its source, and
+neither source silently drops a candidate it could not enrich.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import tempfile
+import unittest
+
+from gate_core import candidates, chemistry
+from gate_core.errors import GateError
+
+HEADER = (
+    "rank,match,reverse_match,probability,name,cas,formula,mw,library,library_id,retention_index\n"
+)
+
+
+def write_hits(rows: list[str]) -> pathlib.Path:
+    handle = tempfile.NamedTemporaryFile(
+        "w", suffix=".hits.csv", delete=False, encoding="utf-8", newline=""
+    )
+    with handle:
+        handle.write(HEADER)
+        for row in rows:
+            handle.write(row + "\n")
+    return pathlib.Path(handle.name)
+
+
+class NistHitSource(unittest.TestCase):
+    def test_reads_the_real_column_names(self) -> None:
+        """The columns are the ones `dsh-nist` writes, taken from its report module."""
+
+        path = write_hits(
+            [
+                '1,800,850,55.50,"Example compound",888-88-0,C5H2Cl3N,181,mainlib,12345,123456',
+            ]
+        )
+        found = candidates.load_nist_hits(path)
+        self.assertEqual(len(found), 1)
+        hit = found[0]
+        self.assertEqual(hit.source, candidates.SOURCE_NIST_HIT)
+        self.assertEqual(hit.label, "Example compound")
+        self.assertEqual(hit.formula, "C5H2Cl3N")
+        self.assertEqual(hit.library, "mainlib")
+        self.assertAlmostEqual(hit.library_probability or 0.0, 55.50)
+        self.assertAlmostEqual(hit.library_retention_index or 0.0, 123456.0)
+
+    def test_computes_the_numbers_rather_than_leaving_them_to_the_model(self) -> None:
+        path = write_hits(["1,800,850,55.50,X,0,C5H2Cl3N,181,mainlib,1,0"])
+        hit = candidates.load_nist_hits(path)[0]
+        self.assertAlmostEqual(hit.neutral_mass or 0.0, chemistry.monoisotopic_mass("C5H2Cl3N"))
+        self.assertAlmostEqual(hit.rdbe or 0.0, 4.0)
+        self.assertIsNotNone(hit.isotope_theory)
+        self.assertGreater(hit.isotope_theory["m_plus_2"], 0.0)
+
+    def test_a_hit_without_a_formula_is_kept_and_flagged(self) -> None:
+        """Dropping it would shrink the candidate set without saying so."""
+
+        path = write_hits(["1,500,500,50,Mystery compound,,,200,replib,2,0"])
+        found = candidates.load_nist_hits(path)
+        self.assertEqual(len(found), 1)
+        self.assertIsNone(found[0].formula)
+        self.assertIsNone(found[0].mass_error_ppm)
+        self.assertTrue(any("no formula" in note for note in found[0].notes))
+
+    def test_mass_error_is_computed_against_one_stated_adduct(self) -> None:
+        """Not against the best of five: the adduct is a property of the acquisition.
+
+        Taking the smallest absolute error across several hypothetical adducts would let a
+        candidate through on whichever hypothesis flattered it, and the number would then be
+        quoted as if it meant one thing.
+        """
+
+        neutral = chemistry.monoisotopic_mass("C5H2Cl3N")
+        precursor = neutral + chemistry.PROTON_MASS
+        path = write_hits(["1,800,850,55.50,X,0,C5H2Cl3N,181,mainlib,1,0"])
+        hit = candidates.load_nist_hits(path, precursor_mz=precursor)[0]
+        self.assertEqual(set(hit.mass_error_ppm_by_adduct), {"[M+H]+"})
+        self.assertEqual(hit.assumed_adduct, "[M+H]+")
+        self.assertAlmostEqual(hit.mass_error_ppm_by_adduct["[M+H]+"], 0.0, places=6)
+        self.assertIsNotNone(hit.mass_error_ppm)
+        self.assertAlmostEqual(hit.mass_error_ppm, 0.0, places=6)  # type: ignore[arg-type]
+
+    def test_a_different_adduct_gives_a_different_error(self) -> None:
+        """The same precursor read as a sodium adduct is a different measurement."""
+
+        neutral = chemistry.monoisotopic_mass("C5H2Cl3N")
+        precursor = neutral + 22.98976928
+        path = write_hits(["1,800,850,55.50,X,0,C5H2Cl3N,181,mainlib,1,0"])
+        sodium = candidates.load_nist_hits(path, precursor_mz=precursor, adduct="[M+Na]+")[0]
+        self.assertEqual(sodium.assumed_adduct, "[M+Na]+")
+        self.assertLess(abs(sodium.mass_error_ppm or 1e9), 5.0)
+        # And the protonated reading of that same precursor is nowhere near.
+        protonated = candidates.load_nist_hits(path, precursor_mz=precursor, adduct="[M+H]+")[0]
+        self.assertGreater(abs(protonated.mass_error_ppm or 0.0), 10_000.0)
+
+    def test_an_unknown_adduct_is_refused_before_any_file_work(self) -> None:
+        path = write_hits(["1,800,850,55.50,X,0,C5H2Cl3N,181,mainlib,1,0"])
+        with self.assertRaises(ValueError):
+            candidates.load_nist_hits(path, precursor_mz=200.0, adduct="[2M+H]+")
+
+    def test_the_assumed_adduct_reaches_the_state(self) -> None:
+        """The number is only interpretable alongside the ion it refers to."""
+
+        neutral = chemistry.monoisotopic_mass("C5H2Cl3N")
+        path = write_hits(["1,800,850,55.50,X,0,C5H2Cl3N,181,mainlib,1,0"])
+        hit = candidates.load_nist_hits(
+            path, precursor_mz=neutral + chemistry.PROTON_MASS, adduct="[M+H]+"
+        )[0]
+        state = hit.as_state()
+        self.assertEqual(state["assumed_adduct"], "[M+H]+")
+        self.assertIn("mass_error_ppm", state)
+
+    def test_no_adduct_is_recorded_when_no_precursor_was_given(self) -> None:
+        path = write_hits(["1,800,850,55.50,X,0,C5H2Cl3N,181,mainlib,1,0"])
+        hit = candidates.load_nist_hits(path)[0]
+        self.assertIsNone(hit.assumed_adduct)
+        self.assertNotIn("assumed_adduct", hit.as_state())
+
+    def test_ids_are_regular_and_generated(self) -> None:
+        path = write_hits(
+            [
+                "1,800,850,55.50,First,0,C5H2Cl3N,181,mainlib,1,0",
+                "2,500,600,20.5,Second,0,C6H6,78,mainlib,2,0",
+            ]
+        )
+        found = candidates.load_nist_hits(path)
+        self.assertEqual([c.candidate_id for c in found], ["cand_001", "cand_002"])
+
+    def test_rejects_a_file_that_is_not_a_hit_table(self) -> None:
+        handle = tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False, encoding="utf-8")
+        with handle:
+            handle.write("mz,intensity\n100,5\n")
+        with self.assertRaises(GateError) as caught:
+            candidates.load_nist_hits(pathlib.Path(handle.name))
+        self.assertEqual(caught.exception.code, "UNSUPPORTED_INPUT")
+        self.assertIn("not a NIST hit table", caught.exception.message)
+
+    def test_refuses_an_empty_hit_table(self) -> None:
+        path = write_hits([])
+        with self.assertRaises(GateError) as caught:
+            candidates.load_nist_hits(path)
+        self.assertEqual(caught.exception.code, "NO_CANDIDATES")
+
+    def test_the_state_form_omits_absent_facts(self) -> None:
+        path = write_hits(["1,500,500,50,Mystery compound,,,200,replib,2,0"])
+        hit = candidates.load_nist_hits(path)[0]
+        state = hit.as_state()
+        self.assertEqual(state["source"], candidates.SOURCE_NIST_HIT)
+        self.assertNotIn("mass_error_ppm", state)
+        self.assertNotIn("formula", state)
+
+
+class EnumeratedSource(unittest.TestCase):
+    def test_refuses_without_a_stated_mass_accuracy(self) -> None:
+        """The single most important refusal in this module."""
+
+        with self.assertRaises(GateError) as caught:
+            candidates.enumerate_candidates(180.9, None)
+        self.assertEqual(caught.exception.code, "PRECISION_REQUIRED")
+        self.assertIn("ppm", caught.exception.message)
+        self.assertIn("precisionPpm", caught.exception.message)
+
+    def test_refuses_a_zero_mass_accuracy(self) -> None:
+        with self.assertRaises(GateError) as caught:
+            candidates.enumerate_candidates(180.9, 0.0)
+        self.assertEqual(caught.exception.code, "PRECISION_REQUIRED")
+
+    def test_finds_the_composition_behind_a_protonated_precursor(self) -> None:
+        neutral = chemistry.monoisotopic_mass("C5H2Cl3N")
+        precursor = neutral + chemistry.PROTON_MASS
+        found = candidates.enumerate_candidates(
+            precursor, 3.0, adducts=["[M+H]+"], require_integer_rdbe=True
+        )
+        self.assertIn("C5H2Cl3N", [c.formula for c in found])
+        for candidate in found:
+            self.assertEqual(candidate.source, candidates.SOURCE_ENUMERATED)
+            self.assertIsNotNone(candidate.mass_error_ppm)
+            self.assertIsNotNone(candidate.isotope_theory)
+
+    def test_candidates_carry_generated_ids(self) -> None:
+        found = candidates.enumerate_candidates(180.9260, 5.0, adducts=["[M+H]+"])
+        self.assertEqual(found[0].candidate_id, "cand_001")
+
+    def test_a_tighter_tolerance_yields_no_more_candidates(self) -> None:
+        wide = candidates.enumerate_candidates(180.9260, 20.0, adducts=["[M+H]+"])
+        tight = candidates.enumerate_candidates(180.9260, 2.0, adducts=["[M+H]+"])
+        self.assertLessEqual(len(tight), len(wide))
+
+    def test_reports_no_candidates_rather_than_an_empty_set(self) -> None:
+        """A tolerance narrower than the gap between any two compositions at m/z 5000."""
+
+        with self.assertRaises(GateError) as caught:
+            candidates.enumerate_candidates(5000.0, 0.0001, adducts=["[M+H]+"])
+        self.assertEqual(caught.exception.code, "NO_CANDIDATES")
+
+
+class Merging(unittest.TestCase):
+    def test_one_entry_per_formula_across_sources(self) -> None:
+        from_hits = candidates.load_nist_hits(
+            write_hits(["1,800,850,55.50,X,0,C5H2Cl3N,181,mainlib,1,0"])
+        )
+        neutral = chemistry.monoisotopic_mass("C5H2Cl3N")
+        enumerated = candidates.enumerate_candidates(
+            neutral + chemistry.PROTON_MASS, 3.0, adducts=["[M+H]+"]
+        )
+        merged, dropped = candidates.merge_candidates(from_hits, enumerated)
+        formulas = [c.formula for c in merged]
+        self.assertEqual(len(formulas), len(set(formulas)))
+        self.assertEqual(dropped, 0)
+        kept = next(c for c in merged if c.formula == "C5H2Cl3N")
+        self.assertEqual(kept.source, candidates.SOURCE_NIST_HIT)
+        self.assertTrue(any("enumerated" in note for note in kept.notes))
+
+    def test_truncation_is_counted_not_hidden(self) -> None:
+        enumerated = candidates.enumerate_candidates(180.9260, 20.0, adducts=["[M+H]+"])
+        self.assertGreater(len(enumerated), 2)
+        merged, dropped = candidates.merge_candidates(enumerated, limit=2)
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(dropped, len(enumerated) - 2)
+
+    def test_truncation_keeps_the_closest_fits(self) -> None:
+        enumerated = candidates.enumerate_candidates(180.9260, 20.0, adducts=["[M+H]+"])
+        merged, _dropped = candidates.merge_candidates(enumerated, limit=1)
+        errors = [
+            abs(c.mass_error_ppm) for c in enumerated if c.mass_error_ppm is not None
+        ]
+        self.assertAlmostEqual(abs(merged[0].mass_error_ppm or 0.0), min(errors), places=6)
+
+    def test_source_summary_counts_each_source(self) -> None:
+        from_hits = candidates.load_nist_hits(write_hits(["1,800,850,55.50,X,0,C6H6,78,mainlib,1,0"]))
+        enumerated = candidates.enumerate_candidates(180.9260, 10.0, adducts=["[M+H]+"])
+        merged, _dropped = candidates.merge_candidates(from_hits, enumerated)
+        summary = candidates.summarize_sources(merged)
+        self.assertEqual(summary[candidates.SOURCE_NIST_HIT], 1)
+        self.assertIn(candidates.SOURCE_ENUMERATED, summary)
+
+
+class ObservedIsotope(unittest.TestCase):
+    def test_reads_m_plus_one_and_two_from_a_peak_list(self) -> None:
+        peaks = [(180.0, 100.0), (181.0, 10.0), (182.0, 32.0)]
+        observed = candidates.observed_isotope_from_peaks(peaks, 180.0)
+        self.assertIsNotNone(observed)
+        self.assertAlmostEqual(observed["m_plus_1"], 0.10, places=6)
+        self.assertAlmostEqual(observed["m_plus_2"], 0.32, places=6)
+
+    def test_returns_nothing_without_a_monoisotopic_peak(self) -> None:
+        self.assertIsNone(candidates.observed_isotope_from_peaks([(100.0, 5.0)], None))
+        self.assertIsNone(candidates.observed_isotope_from_peaks([(100.0, 5.0)], 200.0))
+
+    def test_returns_nothing_for_an_empty_peak_list(self) -> None:
+        self.assertIsNone(candidates.observed_isotope_from_peaks([], 100.0))
+
+
+class MolecularIonGuess(unittest.TestCase):
+    def test_takes_the_heaviest_peak_above_the_floor(self) -> None:
+        peaks = [(100.0, 100.0), (150.0, 2.0), (180.0, 40.0)]
+        self.assertEqual(candidates.highest_mass_plausible_molecular_ion(peaks), 180.0)
+
+    def test_ignores_a_peak_below_the_floor(self) -> None:
+        peaks = [(100.0, 100.0), (180.0, 0.2)]
+        self.assertEqual(candidates.highest_mass_plausible_molecular_ion(peaks), 100.0)
+
+    def test_returns_nothing_for_an_empty_spectrum(self) -> None:
+        self.assertIsNone(candidates.highest_mass_plausible_molecular_ion([]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,414 @@
+"""Tests for :mod:`gate_core.chemistry`.
+
+Every assertion here is a number a reader could check by hand from the constants in
+the module, which is the point: this module is the fact source for the whole plugin,
+so its values are pinned rather than merely exercised.
+"""
+
+from __future__ import annotations
+
+import unittest
+
+from gate_core import chemistry
+
+
+class FormulaParsing(unittest.TestCase):
+    def test_parses_counts_and_implicit_one(self) -> None:
+        species = chemistry.Formula.parse("C5H2Cl3N")
+        self.assertEqual(
+            species.as_dict, {"C": 5, "H": 2, "Cl": 3, "N": 1}
+        )
+
+    def test_renders_in_hill_notation(self) -> None:
+        species = chemistry.Formula.parse("Cl3NC5H2")
+        self.assertEqual(str(species), "C5H2Cl3N")
+
+    def test_renders_omits_a_count_of_one(self) -> None:
+        self.assertEqual(str(chemistry.Formula.parse("CH4O")), "CH4O")
+        self.assertEqual(str(chemistry.Formula.parse("C1H4O1")), "CH4O")
+
+    def test_rejects_an_unknown_element(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            chemistry.Formula.parse("C5Xx2")
+        self.assertIn("unknown element", str(caught.exception))
+
+    def test_rejects_trailing_text(self) -> None:
+        with self.assertRaises(ValueError):
+            chemistry.Formula.parse("C5H2)")
+
+    def test_rejects_a_zero_count(self) -> None:
+        with self.assertRaises(ValueError):
+            chemistry.Formula.parse("C0H4")
+
+    def test_rejects_an_empty_formula(self) -> None:
+        with self.assertRaises(ValueError):
+            chemistry.Formula.parse("   ")
+
+    def test_strips_spaces_and_commas(self) -> None:
+        self.assertEqual(
+            chemistry.Formula.parse(" C5 H2, Cl3 N ").as_dict,
+            {"C": 5, "H": 2, "Cl": 3, "N": 1},
+        )
+
+
+class MonoisotopicMass(unittest.TestCase):
+    def test_methane_is_16_da(self) -> None:
+        self.assertAlmostEqual(chemistry.monoisotopic_mass("CH4"), 16.0313, places=3)
+
+    def test_benzene_is_78_da(self) -> None:
+        self.assertAlmostEqual(chemistry.monoisotopic_mass("C6H6"), 78.0470, places=3)
+
+    def test_the_trichloropyridine_hit_from_the_poc(self) -> None:
+        """The sample POC hit: C5H2Cl3N, Mw 181 in the NIST table.
+
+        The comparison is loose on purpose. The library's ``Mw`` and the POC's
+        ``180.88`` are nominal masses from unit-resolution data, so they can only be
+        asked to agree to about a tenth of a dalton — asserting millidalton accuracy
+        against a nominal number would be asserting something the data never claimed.
+        """
+
+        mass = chemistry.monoisotopic_mass("C5H2Cl3N")
+        self.assertAlmostEqual(mass, 180.93, delta=0.05)
+        self.assertAlmostEqual(mass, 181.0, delta=0.5)
+
+    def test_accepts_a_parsed_formula(self) -> None:
+        species = chemistry.Formula.parse("C6H6")
+        self.assertAlmostEqual(
+            chemistry.monoisotopic_mass(species), chemistry.monoisotopic_mass("C6H6")
+        )
+
+
+class MassError(unittest.TestCase):
+    def test_sign_is_positive_when_the_measurement_is_heavier(self) -> None:
+        self.assertAlmostEqual(chemistry.mass_error_ppm(101.0, 100.0), 10000.0, places=6)
+
+    def test_is_antisymmetric(self) -> None:
+        heavier = chemistry.mass_error_ppm(100.001, 100.0)
+        lighter = chemistry.mass_error_ppm(99.999, 100.0)
+        self.assertAlmostEqual(heavier, -lighter, places=9)
+
+    def test_a_perfect_match_is_zero(self) -> None:
+        self.assertEqual(chemistry.mass_error_ppm(180.9260, 180.9260), 0.0)
+
+    def test_refuses_a_zero_theoretical_mass(self) -> None:
+        with self.assertRaises(ValueError):
+            chemistry.mass_error_ppm(10.0, 0.0)
+
+    def test_one_ppm_at_mz_200_is_two_ten_thousandths(self) -> None:
+        """The arithmetic behind the accuracy table in the design document."""
+
+        self.assertAlmostEqual(200.0 * 1e-6, 0.0002, places=9)
+        self.assertAlmostEqual(200.0 * 10e-6, 0.002, places=9)
+
+
+class Adducts(unittest.TestCase):
+    def test_known_adduct_shifts(self) -> None:
+        self.assertAlmostEqual(chemistry.adduct_mass("[M+H]+")[0], 1.00728, places=5)
+        self.assertEqual(chemistry.adduct_mass("[M+H]+")[1], 1)
+
+    def test_protonated_benzene_precursor(self) -> None:
+        """C6H6 = 78.0470; [M+H]+ is therefore near m/z 79.0543."""
+
+        mass = chemistry.neutral_mass_from_precursor(79.0543, "[M+H]+")
+        self.assertAlmostEqual(mass, 78.0470, places=3)
+
+    def test_a_protonated_precursor_recovers_its_own_neutral_mass(self) -> None:
+        neutral = chemistry.monoisotopic_mass("C5H2Cl3N")
+        precursor = neutral + chemistry.PROTON_MASS
+        self.assertAlmostEqual(
+            chemistry.neutral_mass_from_precursor(precursor, "[M+H]+"), neutral, places=9
+        )
+
+    def test_an_unknown_adduct_is_an_error(self) -> None:
+        with self.assertRaises(ValueError):
+            chemistry.adduct_mass("[2M+H]+")
+
+
+class RingAndDoubleBondEquivalent(unittest.TestCase):
+    def test_benzene_is_four(self) -> None:
+        self.assertAlmostEqual(chemistry.rdbe("C6H6"), 4.0, places=9)
+
+    def test_methane_is_zero(self) -> None:
+        self.assertAlmostEqual(chemistry.rdbe("CH4"), 0.0, places=9)
+
+    def test_halogens_count_as_hydrogen(self) -> None:
+        """Chlorobenzene C6H5Cl has the same ring count as benzene, not one more."""
+
+        self.assertAlmostEqual(chemistry.rdbe("C6H5Cl"), 4.0, places=9)
+
+    def test_trivalent_nitrogen_adds_a_half(self) -> None:
+        """Pyridine C5H5N: 5 - 5/2 + 1/2 + 1 = 4."""
+
+        self.assertAlmostEqual(chemistry.rdbe("C5H5N"), 4.0, places=9)
+
+    def test_the_poc_hit_is_a_whole_number(self) -> None:
+        """C5H2Cl3N: 5 - (2+3)/2 + 1/2 + 1 = 4."""
+
+        self.assertAlmostEqual(chemistry.rdbe("C5H2Cl3N"), 4.0, places=9)
+
+    def test_a_saturated_chain_is_zero(self) -> None:
+        self.assertAlmostEqual(chemistry.rdbe("C6H14"), 0.0, places=9)
+
+    def test_an_impossible_formula_goes_negative(self) -> None:
+        self.assertLess(chemistry.rdbe("C2H20"), 0.0)
+
+
+class IsotopePattern(unittest.TestCase):
+    """Intensities are relative to the monoisotopic peak, which is itself < 1.
+
+    The expected values are hand calculations from the constants in
+    :mod:`gate_core.chemistry`, term by term. Two traps are pinned here because the
+    first implementation fell into both:
+
+    * the atoms that do *not* change must keep the monoisotopic abundance, so
+      ``M+1 / M`` is not "1.1 % per carbon";
+    * a heavy isotope belongs to a *specific* isotope, so a single 34S makes an M+2
+      peak even though "one heavy sulfur atom" sounds like M+1. Sulfur needs an
+      isotope-subset enumeration, not a count of heavy atoms.
+    """
+
+    def test_dichloromethane_matches_the_hand_calculation(self) -> None:
+        """CH2Cl2 at the default depth: M+0 = 0.5677, M+1 = 0.00627, M+2 = 0.36327.
+
+        The instructive number is the ratio, not the absolute one. Two chlorines make
+        M+0 a minority peak, so ``M+1 / M+0`` is only 1.1 % — far below the "about
+        1.1 % per carbon" rule of thumb, because that rule is stated for molecules
+        whose monoisotopic peak is essentially the whole molecule. Both chlorine
+        atoms contribute to M+2, which is why M+2 is 64 % of M+0.
+        """
+
+        pattern = chemistry.isotope_pattern("CH2Cl2")
+        self.assertAlmostEqual(pattern.envelope[0], 0.5676858, places=6)
+        self.assertAlmostEqual(pattern.m_plus_1, 0.0062705, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2, 0.3632724, places=6)
+        self.assertAlmostEqual(pattern.m_plus_1 / pattern.envelope[0], 0.011046, places=5)
+        self.assertAlmostEqual(pattern.m_plus_2 / pattern.envelope[0], 0.639919, places=5)
+
+    def test_the_envelope_sums_to_almost_one(self) -> None:
+        """A closed-form check on the whole computation, not on one term.
+
+        Closing the sum requires a deeper shift and a higher substitution cap than the
+        defaults, which is the honest statement of what the defaults truncate: for a
+        molecule with many carbons or hydrogens the tail beyond ``max_shift``
+        substitutions is around two percent of the envelope.
+        """
+
+        for formula, depth, substitutions in (
+            ("C6H6", 8, 8),
+            ("C2H6S", 8, 8),
+            ("CH2Cl2", 8, 8),
+            ("C6H5Br", 6, 6),
+            ("C5H2Cl3N", 8, 8),
+        ):
+            with self.subTest(formula=formula):
+                pattern = chemistry.isotope_pattern(
+                    formula, max_shift=depth, max_substitutions=substitutions
+                )
+                self.assertAlmostEqual(sum(pattern.envelope.values()), 1.0, places=4)
+
+    def test_the_default_substitution_cap_truncates_a_small_tail(self) -> None:
+        """The truncation is documented behaviour, so it is pinned rather than implied."""
+
+        truncated = chemistry.isotope_pattern("C6H6", max_shift=4)
+        complete = chemistry.isotope_pattern("C6H6", max_shift=4, max_substitutions=6)
+        self.assertLess(sum(truncated.envelope.values()), 1.0)
+        self.assertAlmostEqual(sum(complete.envelope.values()), 1.0, places=4)
+        # The truncated tail is a couple of percent, not a rounding error.
+        self.assertGreater(1.0 - sum(truncated.envelope.values()), 0.01)
+        self.assertLess(1.0 - sum(truncated.envelope.values()), 0.05)
+
+    def test_a_substitution_cap_below_one_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            chemistry.isotope_pattern("C6H6", max_substitutions=0)
+
+    def test_two_chlorines_make_the_second_peak_the_tallest(self) -> None:
+        """The diagnostic fact about a dichlorinated compound: M+2 dominates M+1."""
+
+        pattern = chemistry.isotope_pattern("CH2Cl2")
+        self.assertGreater(pattern.m_plus_2, 8 * pattern.m_plus_1)
+
+    def test_m_plus_one_grows_with_carbon_count(self) -> None:
+        one = chemistry.isotope_pattern("CH4", max_shift=8, max_substitutions=8)
+        six = chemistry.isotope_pattern("C6H14", max_shift=8, max_substitutions=8)
+        self.assertGreater(six.m_plus_1, one.m_plus_1)
+        # M+1 / M+0 is the familiar "about 1.1 % per carbon".
+        self.assertAlmostEqual(one.m_plus_1 / one.envelope[0], 0.011276, places=5)
+        self.assertAlmostEqual(six.m_plus_1 / six.envelope[0], 0.065814, places=5)
+
+    def test_a_single_34s_sulfur_makes_an_m_plus_two_peak(self) -> None:
+        """C2H6S: the 34S term alone is 4.2 % of M+0, so M+2/M+1 is about 1.5.
+
+        This is the assertion that fails if heavy isotopes are treated as "k heavy
+        atoms of this element": 33S and 34S are different isotopes, and a single
+        sulfur atom can only carry one of them.
+        """
+
+        pattern = chemistry.isotope_pattern("C2H6S")
+        self.assertAlmostEqual(pattern.envelope[0], 0.9290396, places=6)
+        self.assertAlmostEqual(pattern.m_plus_1, 0.0278592, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2, 0.0418467, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2 / pattern.m_plus_1, 1.5021, places=3)
+
+    def test_bromine_gives_a_near_equal_pair_two_daltons_apart(self) -> None:
+        """Br is the element whose M+2 approaches M+1, and it sits at +2, not +1."""
+
+        pattern = chemistry.isotope_pattern("C6H5Br", max_shift=6)
+        self.assertAlmostEqual(pattern.m_plus_1, 0.0310942, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2, 0.4628632, places=6)
+
+    def test_a_single_chlorine_is_a_third_at_m_plus_two(self) -> None:
+        pattern = chemistry.isotope_pattern("C6H5Cl", max_shift=6)
+        self.assertAlmostEqual(pattern.m_plus_1, 0.0464726, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2, 0.2283898, places=6)
+
+    def test_three_chlorines_produce_the_observed_poc_envelope(self) -> None:
+        """The sample POC spectrum shows 180.88 : 182.88 : 184.87 ≈ 40 : 39 : 13.
+
+        The diagnostic content is the *ratio*, not the absolute values: the POC
+        normalised to its base peak while these intensities are relative to the
+        monoisotopic peak, which is a minority species here (41 %). What has to hold
+        is a tall M+2 and a still-substantial M+4, which is what three chlorines do
+        and what no chlorine-free composition does.
+        """
+
+        pattern = chemistry.isotope_pattern("C5H2Cl3N", max_shift=8)
+        self.assertGreater(pattern.m_plus_2 / pattern.m_plus_1, 10.0)
+        self.assertGreater(pattern.m_plus_2 / pattern.envelope[0], 0.9)
+        ratio_4_over_2 = pattern.envelope[4] / pattern.m_plus_2
+        self.assertGreater(ratio_4_over_2, 0.25)
+        self.assertLess(ratio_4_over_2, 0.4)
+
+    def test_a_single_isotope_element_does_not_disturb_the_envelope(self) -> None:
+        """P and I have one stable isotope, so M+1/M+0 is fixed by the carbon count.
+
+        C6H5, C6H5P and C6H5I share that ratio because all three are five-carbon
+        aromatics; what changes is the absolute scale, since each adds a different
+        monoisotopic mass. This is the isotope-side statement of "a single-isotope
+        element only scales M+0".
+        """
+
+        plain = chemistry.isotope_pattern("C6H5", max_shift=8, max_substitutions=8)
+        with_p = chemistry.isotope_pattern("C6H5P", max_shift=8, max_substitutions=8)
+        with_i = chemistry.isotope_pattern("C6H5I", max_shift=8, max_substitutions=8)
+        expected = 0.065469
+        for pattern in (plain, with_p, with_i):
+            self.assertAlmostEqual(pattern.m_plus_1 / pattern.envelope[0], expected, places=5)
+
+    def test_deeper_shifts_are_available_when_asked_for(self) -> None:
+        shallow = chemistry.isotope_pattern("C5H2Cl3N", max_shift=2)
+        deep = chemistry.isotope_pattern("C5H2Cl3N", max_shift=4)
+        self.assertNotIn(4, shallow.envelope)
+        self.assertIn(4, deep.envelope)
+
+    def test_the_dictionary_form_is_serialisable(self) -> None:
+        value = chemistry.isotope_pattern("C6H6").as_dict()
+        self.assertEqual(set(value), {"m_plus_1", "m_plus_2"})
+
+
+class Enumeration(unittest.TestCase):
+    def test_finds_the_known_formula_from_its_exact_mass(self) -> None:
+        target = chemistry.monoisotopic_mass("C5H2Cl3N")
+        found = chemistry.enumerate_formulas(target, 3.0)
+        self.assertIn("C5H2Cl3N", [candidate.formula for candidate in found])
+
+    def test_every_candidate_is_inside_the_window(self) -> None:
+        target = chemistry.monoisotopic_mass("C6H6")
+        found = chemistry.enumerate_formulas(target, 5.0, elements=["C", "H"])
+        for candidate in found:
+            self.assertLessEqual(abs(chemistry.mass_error_ppm(target, candidate.neutral_mass)), 5.0)
+
+    def test_results_are_sorted_by_distance_from_the_target(self) -> None:
+        target = chemistry.monoisotopic_mass("C6H6")
+        found = chemistry.enumerate_formulas(target, 20.0, elements=["C", "H"])
+        distances = [abs(candidate.neutral_mass - target) for candidate in found]
+        self.assertEqual(distances, sorted(distances))
+
+    def test_a_tighter_window_admits_no_more_than_a_wider_one(self) -> None:
+        target = chemistry.monoisotopic_mass("C6H6")
+        tight = chemistry.enumerate_formulas(target, 1.0, elements=["C", "H"])
+        wide = chemistry.enumerate_formulas(target, 20.0, elements=["C", "H"])
+        self.assertLessEqual(len(tight), len(wide))
+
+    def test_requiring_a_whole_number_rdbe_removes_radical_compositions(self) -> None:
+        target = chemistry.monoisotopic_mass("C6H6")
+        loose = chemistry.enumerate_formulas(target, 5.0, elements=["C", "H"])
+        strict = chemistry.enumerate_formulas(
+            target, 5.0, elements=["C", "H"], require_integer_rdbe=True
+        )
+        self.assertLessEqual(len(strict), len(loose))
+        for candidate in strict:
+            self.assertAlmostEqual(candidate.rdbe, round(candidate.rdbe), places=6)
+
+    def test_refuses_a_unit_resolution_tolerance(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            chemistry.enumerate_formulas(200.0, 0.0)
+        self.assertIn("mass accuracy", str(caught.exception))
+
+    def test_refuses_an_unusable_target_mass(self) -> None:
+        with self.assertRaises(ValueError):
+            chemistry.enumerate_formulas(0.0, 3.0)
+
+    def test_refuses_an_unknown_element(self) -> None:
+        with self.assertRaises(ValueError):
+            chemistry.enumerate_formulas(100.0, 3.0, elements=["C", "Xx"])
+
+    def test_refuses_rather_than_running_forever(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            chemistry.enumerate_formulas(5000.0, 2000.0, max_combinations=1000)
+        self.assertIn("compositions", str(caught.exception))
+
+    def test_candidates_carry_their_computed_numbers(self) -> None:
+        target = chemistry.monoisotopic_mass("C6H6")
+        found = chemistry.enumerate_formulas(target, 1.0, elements=["C", "H"])
+        best = min(found, key=lambda candidate: abs(candidate.neutral_mass - target))
+        self.assertEqual(best.formula, "C6H6")
+        self.assertAlmostEqual(best.rdbe, 4.0, places=9)
+        self.assertAlmostEqual(best.isotope.m_plus_1, 0.0409617, places=6)
+        self.assertEqual(best.as_dict()["formula"], "C6H6")
+
+
+class EnumerationFromPrecursor(unittest.TestCase):
+    def test_recovers_the_formula_of_a_protonated_ion(self) -> None:
+        neutral = chemistry.monoisotopic_mass("C5H2Cl3N")
+        precursor = neutral + chemistry.PROTON_MASS
+        found = chemistry.enumerate_from_precursor(precursor, 3.0, adducts=["[M+H]+"])
+        self.assertIn("C5H2Cl3N", [candidate.formula for candidate in found])
+
+    def test_every_hypothesis_is_reported_even_though_one_is_closest(self) -> None:
+        neutral = chemistry.monoisotopic_mass("C5H2Cl3N")
+        precursor = neutral + chemistry.PROTON_MASS
+        found = chemistry.enumerate_from_precursor(precursor, 3.0)
+        by_formula = {candidate.formula: candidate for candidate in found}
+        target = by_formula["C5H2Cl3N"]
+        self.assertEqual(
+            set(target.mass_error_ppm_by_adduct),
+            {label for label, _shift, _charge in chemistry.ADDUCTS},
+        )
+        self.assertAlmostEqual(target.mass_error_ppm_by_adduct["[M+H]+"], 0.0, places=6)
+        self.assertGreater(
+            abs(target.mass_error_ppm_by_adduct["[M+Na]+"]), 1000.0
+        )
+
+    def test_a_composition_reachable_twice_appears_once(self) -> None:
+        precursor = 79.0543
+        found = chemistry.enumerate_from_precursor(precursor, 5.0)
+        formulas = [candidate.formula for candidate in found]
+        self.assertEqual(len(formulas), len(set(formulas)))
+
+    def test_results_are_sorted_by_their_best_hypothesis(self) -> None:
+        precursor = 79.0543
+        found = chemistry.enumerate_from_precursor(precursor, 5.0)
+        errors = [
+            min(abs(value) for value in candidate.mass_error_ppm_by_adduct.values())
+            for candidate in found
+        ]
+        self.assertEqual(errors, sorted(errors))
+
+    def test_refuses_without_a_mass_accuracy(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            chemistry.enumerate_from_precursor(200.0, 0.0)
+        self.assertIn("ppm", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

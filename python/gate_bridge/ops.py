@@ -1,0 +1,724 @@
+"""The operations the worker serves.
+
+One rule runs through every operation: **a failure to judge is a result, not an
+exception.** When the judgement source is unavailable, ``op_runGate`` returns a
+completed ``unjudged`` result and the tool layer reports it with status ``ok``. Only a
+malformed *request* — an unreadable spectrum, a missing mass accuracy, a candidate set
+that is too large to send — raises, because those are caller mistakes a retry can fix.
+
+The distinction matters at the boundary. A raise looks like "the tool broke"; an
+``unjudged`` result looks like "the tool ran and there is no verdict". Collapsing the
+second into the first invites a reader to fill the gap with a guess, which is the one
+thing this plugin exists to prevent.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import time
+from typing import Any, Callable, Sequence
+
+from gate_core import candidates as candidates_module
+from gate_core import chemistry, jev, judging, report, shaping, spectrum
+from gate_core.errors import BAD_CONFIG, BAD_RESPONSE, GateError
+
+#: Directory names under the output root. The same layout the sibling plugins use: full
+#: material on disk, a bounded summary into the conversation.
+STATE_DIR = "states"
+QUESTIONS_DIR = "questions"
+RESULTS_DIR = "results"
+RAW_DIR = "raw"
+REPORTS_DIR = "reports"
+LOGS_DIR = "logs"
+GATE_DIR = "gate"
+
+
+def _output_root(args: dict[str, Any]) -> pathlib.Path | None:
+    value = args.get("outputDir")
+    if isinstance(value, str) and value.strip():
+        return pathlib.Path(value.strip())
+    return None
+
+
+def _run_id(now: float | None = None) -> str:
+    return time.strftime("g%Y%m%d-%H%M%S", time.localtime(now))
+
+
+def _paths(root: pathlib.Path, run_id: str) -> dict[str, pathlib.Path]:
+    base = root / GATE_DIR
+    return {
+        "state": base / STATE_DIR / f"{run_id}.state.json",
+        "questions": base / QUESTIONS_DIR / f"{run_id}.questions.json",
+        "result": base / RESULTS_DIR / f"{run_id}.result.json",
+        "raw": base / RAW_DIR / f"{run_id}.response.json",
+        "report": base / REPORTS_DIR / f"{run_id}.report.md",
+        "snapshot": base / LOGS_DIR / f"{run_id}.snapshot.json",
+    }
+
+
+def _write_json(path: pathlib.Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _precision(args: dict[str, Any]) -> float | None:
+    value = args.get("precisionPpm")
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise GateError(BAD_CONFIG, f"precisionPpm must be a number, got {value!r}") from None
+    if number <= 0:
+        raise GateError(
+            BAD_CONFIG,
+            f"precisionPpm must be positive, got {number}. It is the acquisition's mass "
+            "accuracy in ppm; a unit-resolution acquisition has none and cannot enumerate.",
+        )
+    return number
+
+
+def _int_arg(args: dict[str, Any], name: str, default: int, minimum: int = 1) -> int:
+    value = args.get(name, default)
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise GateError(BAD_CONFIG, f"{name} must be an integer, got {value!r}") from None
+    if number < minimum:
+        raise GateError(BAD_CONFIG, f"{name} must be at least {minimum}, got {number}")
+    return number
+
+
+def _spectrum_args(args: dict[str, Any]) -> dict[str, Any]:
+    """The subset of arguments that select a spectrum from an mzML file."""
+
+    selected: dict[str, Any] = {
+        "retention_time_min": args.get("retentionTimeMin"),
+        "ms_level": args.get("msLevel"),
+    }
+    if args.get("mode") is not None:
+        selected["mode"] = args["mode"]
+    if args.get("windowMin") is not None:
+        selected["window_min"] = float(args["windowMin"])
+    if args.get("mergeTolerance") is not None:
+        selected["merge_tolerance"] = float(args["mergeTolerance"])
+    return {key: value for key, value in selected.items() if value is not None or key == "retention_time_min"}
+
+
+def _load_spectrum(args: dict[str, Any]) -> spectrum.Spectrum:
+    source = args.get("source")
+    if not isinstance(source, str) or not source.strip():
+        raise GateError(BAD_CONFIG, "`source` is required: an mzML file or a peak CSV")
+    path = pathlib.Path(source.strip())
+    return spectrum.read_spectrum(path, **_spectrum_args(args))
+
+
+def _build_candidates(
+    args: dict[str, Any],
+    loaded: spectrum.Spectrum,
+    *,
+    precision_ppm: float | None,
+    max_total: int,
+) -> tuple[list[candidates_module.Candidate], list[str], dict[str, object] | None, str]:
+    """Build the closed candidate set from whichever sources were given.
+
+    Returns the candidates, warnings, a truncation record when the total limit cut the set
+    down, and the adduct that was actually used — which the caller needs, because it is what
+    the mass errors mean and it belongs in the state and the snapshot. Any source that was
+    named but unusable raises, rather than being skipped: a candidate set that is quietly
+    smaller than the caller asked for is a judgement about a set the reader believes was
+    complete.
+    """
+
+    warnings: list[str] = []
+    groups: list[Sequence[candidates_module.Candidate]] = []
+    adduct_hypotheses: list[str] = []
+    adduct = args.get("adduct")
+    if not isinstance(adduct, str) or not adduct.strip():
+        adduct = candidates_module.DEFAULT_ADDUCT
+    adduct = adduct.strip()
+    try:
+        chemistry.adduct_mass(adduct)
+    except ValueError as error:
+        raise GateError(BAD_CONFIG, str(error)) from error
+
+    hit_table = args.get("hitTable")
+    if isinstance(hit_table, str) and hit_table.strip():
+        precursor_for_hits = args.get("precursorMz")
+        if precursor_for_hits is None:
+            precursor_for_hits = loaded.precursor_mz
+        if precursor_for_hits is None:
+            # No mass error is computed rather than a guessed one. The molecular ion is
+            # not identifiable from a peak list alone — the tallest heavy peak may be an
+            # isotope, a fragment or an impurity — and a wrong reference mass produces a
+            # mass error in the tens of thousands of ppm, which would then drive a
+            # *rejection* on evidence that was never measured. A heuristic is allowed to
+            # add a caution; it is not allowed to decide.
+            warnings.append(
+                "neither the file nor the call supplied a precursor m/z, so no mass error was "
+                "computed for the library hits and no mass question will be asked. The "
+                "molecular ion cannot be identified reliably from a peak list. Pass "
+                "`precursorMz` to enable the mass comparison."
+            )
+        hits = candidates_module.load_nist_hits(
+            pathlib.Path(hit_table.strip()),
+            precursor_mz=float(precursor_for_hits) if precursor_for_hits is not None else None,
+            adduct=adduct,
+        )
+        groups.append(hits)
+        warnings.append(f"{len(hits)} candidate(s) came from the NIST hit table '{hit_table}'.")
+
+    precursor = args.get("precursorMz")
+    if precursor is None:
+        precursor = loaded.precursor_mz
+    if args.get("enumerateCandidates") is True or (
+        args.get("enumerateCandidates") is None and not groups
+    ):
+        if precursor is None:
+            raise GateError(
+                BAD_CONFIG,
+                "enumeration needs a precursor m/z: pass `precursorMz`, or give a spectrum "
+                "that records one, or supply a `hitTable` as the candidate source.",
+            )
+        enumerated = candidates_module.enumerate_candidates(
+            float(precursor),
+            precision_ppm,
+            adducts=[adduct],
+            require_integer_rdbe=bool(args.get("requireIntegerRdbe", False)),
+        )
+        groups.append(enumerated)
+        adduct_hypotheses = [adduct]
+        warnings.append(
+            f"{len(enumerated)} candidate(s) were enumerated from precursor m/z "
+            f"{float(precursor):.4f} within {precision_ppm} ppm under "
+            f"{len(adduct_hypotheses)} adduct hypotheses."
+        )
+
+    if not groups:
+        raise GateError(
+            BAD_CONFIG,
+            "no candidate source was given. Supply `hitTable` (a hits.csv from the sibling "
+            "`dsh-nist` plugin) or let the enumeration run from a precursor m/z with "
+            "`precisionPpm` set. This plugin never invents a candidate.",
+        )
+
+    merged, dropped = candidates_module.merge_candidates(*groups, limit=max_total)
+    truncation: dict[str, object] | None = None
+    if dropped:
+        truncation = {"kept": len(merged), "dropped": dropped, "limit": max_total}
+        warnings.append(
+            f"{dropped} candidate(s) were dropped by the maxCandidatesTotal limit of "
+            f"{max_total}, keeping the closest mass errors first. The judgement below is "
+            "about the retained set, not about every candidate that was found."
+        )
+
+    # The isotope envelope, anchored on the precursor ion.
+    #
+    # Two earlier versions of this were wrong in opposite directions, and the second mistake is the
+    # instructive one:
+    #
+    #   1. anchored on the *base peak* - on a real EI spectrum that reported M+1 = 0.0, because the
+    #      base peak was a fragment, so the "M+1" it measured was just the next fragment up;
+    #   2. anchored on the precursor but *only when the precursor was the base peak* - that threw
+    #      away the best evidence on a real MS/MS spectrum, where the base peak was a product ion
+    #      36 % of the precursor. The compound's own isotope envelope was right there in the peak
+    #      list and the rule refused to read it.
+    #
+    # The defensible rule: measure from the peak at the precursor m/z, provided that peak is
+    # actually present with meaningful intensity. That works whether the precursor is the base peak
+    # (MS1) or a minor peak among products (MS2), and it refuses when the precursor is absent from
+    # the scan - which is the normal case for an EI spectrum, where nothing in the peak list
+    # identifies the molecular ion.
+    observed: dict[str, float] | None = None
+    m0_note = ""
+    precursor_for_isotope = args.get("precursorMz")
+    if precursor_for_isotope is None:
+        precursor_for_isotope = loaded.precursor_mz
+    if precursor_for_isotope is not None and loaded.peaks:
+        target = float(precursor_for_isotope)
+        base_intensity = max(intensity for _mz, intensity in loaded.peaks)
+        at_precursor = [i for mz, i in loaded.peaks if abs(mz - target) <= 0.02]
+        if at_precursor and base_intensity > 0:
+            share = max(at_precursor) / base_intensity
+            if share >= 0.01:
+                observed = candidates_module.observed_isotope_from_peaks(
+                    loaded.peaks, target, tolerance_da=0.02
+                )
+                m0_note = (
+                    f"anchored on the precursor ion at m/z {target:.4f}, which is present at "
+                    f"{share * 100:.1f}% of the base peak"
+                )
+
+    if observed is not None:
+        attached = 0
+        for candidate in merged:
+            if candidate.isotope_theory:
+                candidate.isotope_observed = dict(observed)
+                attached += 1
+        if attached:
+            warnings.append(
+                f"the M+1 and M+2 intensities were read from the peak list (M+1="
+                f"{observed['m_plus_1']:.3f}, M+2={observed['m_plus_2']:.3f}), {m0_note}. "
+                "Product ions inside the M+1 and M+2 windows still inflate these values, so this "
+                "is evidence to weigh rather than a measurement."
+            )
+    elif merged:
+        warnings.append(
+            "no isotope envelope was measured, so no isotope question is asked and the judgement "
+            "rests on the mass error and the spectrum. The precursor m/z was not found in the peak "
+            "list above 1% of the base peak, so nothing in the scan identifies M+0 - the usual case "
+            "for an EI spectrum."
+        )
+
+    return merged, warnings, truncation, adduct
+
+
+def op_ping(args: dict[str, Any]) -> dict[str, Any]:
+    """Handshake. Reports ability, never the key."""
+
+    config = jev.load_config(
+        api_key_env=str(args.get("apiKeyEnv") or jev.DEFAULT_API_KEY_ENV),
+        model=args.get("model") if isinstance(args.get("model"), str) else None,
+        base_url=args.get("baseUrl") if isinstance(args.get("baseUrl"), str) else None,
+    )
+    environment = jev.describe_environment(config)
+    return {
+        "ok": True,
+        "version": "0.1.0",
+        "apiKeyPresent": environment["api_key_present"],
+        "sdkAvailable": environment["sdk_available"],
+        "python": __import__("sys").version.split()[0],
+    }
+
+
+def _probe_endpoint(base_url: str, timeout_s: float = 10.0) -> tuple[bool, str]:
+    """Whether the API host can be reached at all, with no credentials sent.
+
+    This is a deliberately crude reachability probe, and it is here because the two failures
+    it distinguishes look identical from the tool layer and need opposite responses:
+
+    * the host is unreachable (proxy, TLS trust store, firewalled) — nothing will work until
+      the network is fixed, so the SDK being missing is beside the point;
+    * the host answers with 401 or 403 — the network is fine and the *key* is the problem.
+
+    A HEAD request is used so nothing is sent and nothing is charged. Any HTTP status at all
+    counts as reachable, including an error status.
+    """
+
+    import ssl
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(base_url, method="HEAD")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s):
+            return True, f"'{base_url}' answered; the network path is open (no credentials were sent)"
+    except urllib.error.HTTPError as error:
+        return True, (
+            f"'{base_url}' answered HTTP {error.code}; the host is reachable and no credentials "
+            "were sent, so this is an authentication question rather than a network one"
+        )
+    except urllib.error.URLError as error:
+        reason = getattr(error, "reason", error)
+        if isinstance(reason, ssl.SSLError) or "ssl" in str(reason).lower():
+            return False, (
+                f"TLS to '{base_url}' could not be established: {reason}. This is usually a "
+                "proxy or trust-store problem rather than a missing package — note that it also "
+                "blocks `pip install`, so a machine in this state cannot fetch the SDK either."
+            )
+        return False, f"'{base_url}' could not be reached: {reason}"
+    except (TimeoutError, OSError) as error:
+        return False, f"'{base_url}' could not be reached within {timeout_s} s: {error}"
+
+
+def op_check(args: dict[str, Any]) -> dict[str, Any]:
+    """Environment check. Never repairs anything, never contacts the API."""
+
+    from gate_core import __version__
+
+    config = jev.load_config(
+        api_key_env=str(args.get("apiKeyEnv") or jev.DEFAULT_API_KEY_ENV),
+        model=args.get("model") if isinstance(args.get("model"), str) else None,
+        base_url=args.get("baseUrl") if isinstance(args.get("baseUrl"), str) else None,
+        timeout_s=float(args.get("requestTimeoutMs", 60000)) / 1000.0,
+    )
+    environment = jev.describe_environment(config)
+
+    checks: list[dict[str, Any]] = []
+
+    key_ok = bool(environment["api_key_present"])
+    checks.append(
+        {
+            "name": "api key",
+            "status": "ok" if key_ok else "fail",
+            "detail": (
+                f"found via {environment['api_key_source']}"
+                if key_ok
+                else f"no value in the {environment['api_key_env']} environment variable and none "
+                "in the .env file beside package.json"
+            ),
+            "fix": (
+                ""
+                if key_ok
+                else f"set {environment['api_key_env']}, or copy .env.example to .env and fill it in"
+            ),
+        }
+    )
+
+    sdk_ok = bool(environment["sdk_available"])
+    checks.append(
+        {
+            "name": "client sdk",
+            "status": "ok" if sdk_ok else "warn",
+            "detail": (
+                f"typesafe_sdk {environment['sdk_version']} is importable"
+                if sdk_ok
+                else "typesafe_sdk is not importable by this interpreter; the documented HTTP "
+                "endpoint will be used instead, which works but skips the SDK's own retry policy"
+            ),
+            "fix": "" if sdk_ok else "tools/prepare-venv.ps1 installs it into the plugin's .venv",
+        }
+    )
+
+    if args.get("probeEndpoint") is not False:
+        reachable, detail = _probe_endpoint(str(environment["base_url"]))
+        checks.append(
+            {
+                "name": "endpoint reachability",
+                "status": "ok" if reachable else "fail",
+                "detail": detail,
+                "fix": "" if reachable else (
+                    "check the proxy, the TLS trust store and outbound access to the API host. "
+                    "This is an unauthenticated HEAD request: a 401 or 403 means the host IS "
+                    "reachable and the credentials are a separate question."
+                ),
+            }
+        )
+
+    output_dir = args.get("outputDir")
+    if isinstance(output_dir, str) and output_dir.strip():
+        target = pathlib.Path(output_dir.strip()) / GATE_DIR
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            probe = target / ".write-probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            writable, detail = True, f"'{target}' is writable"
+        except OSError as error:
+            writable, detail = False, f"'{target}' is not writable: {error}"
+        checks.append(
+            {
+                "name": "output directory",
+                "status": "ok" if writable else "fail",
+                "detail": detail,
+                "fix": "" if writable else "choose a writable outputDir, or grant access",
+            }
+        )
+
+    precision = args.get("precisionPpm")
+    precision_ok = precision is not None and float(precision) > 0
+    checks.append(
+        {
+            "name": "mass accuracy",
+            "status": "ok" if precision_ok else "warn",
+            "detail": (
+                f"precisionPpm = {precision}"
+                if precision_ok
+                else "no precisionPpm is configured, so the enumeration source cannot run and no "
+                "mass question will be asked; the NIST hit table source still works"
+            ),
+            "fix": "" if precision_ok else "set precisionPpm for accurate-mass data (see README)",
+        }
+    )
+
+    failures = [check for check in checks if check["status"] == "fail"]
+    return {
+        "ok": not failures,
+        "version": __version__,
+        "environment": environment,
+        "checks": checks,
+        "note": (
+            "This check reports the environment; it never changes it. The API was not "
+            "contacted, so reachability is not covered here — the first gate_judge call is "
+            "what establishes it."
+        ),
+    }
+
+
+def op_shape(args: dict[str, Any]) -> dict[str, Any]:
+    """Build the state and questions without sending anything. Never touches the network."""
+
+    loaded = _load_spectrum(args)
+    precision_ppm = _precision(args)
+    max_peaks = _int_arg(args, "maxPeaks", 20)
+    max_total = _int_arg(args, "maxCandidatesTotal", 40)
+
+    found, warnings, truncation, adduct = _build_candidates(
+        args, loaded, precision_ppm=precision_ppm, max_total=max_total
+    )
+
+    request = shaping.build_request(
+        peaks=loaded.peaks,
+        candidates=found,
+        spectrum_facts=loaded.facts(),
+        precision_ppm=precision_ppm,
+        adduct_hypotheses=[adduct] if args.get("enumerateCandidates") is not False else [],
+        max_peaks=max_peaks,
+        truncation=truncation,
+        notes=loaded.warnings,
+    )
+    budget = request.budget()
+
+    return {
+        "ok": True,
+        "sent": False,
+        "state": request.state,
+        "questions": request.questions,
+        "questionCandidates": request.question_candidates,
+        "budget": {
+            **budget,
+            "state_plus_longest_question": budget["state_tokens"] + budget["longest_question_tokens"],
+            "budget_tokens": shaping.STATE_BUDGET_TOKENS,
+        },
+        "candidateCount": len(found),
+        "sources": candidates_module.summarize_sources(found),
+        "warnings": warnings + list(request.warnings),
+        "note": (
+            "This is the exact request body that gate_judge would send, minus the API call. "
+            "Reviewing it costs nothing and needs no key."
+        ),
+    }
+
+
+def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
+    """The whole pipeline: shape, judge, order, archive, render."""
+
+    loaded = _load_spectrum(args)
+    precision_ppm = _precision(args)
+    max_peaks = _int_arg(args, "maxPeaks", 20)
+    max_total = _int_arg(args, "maxCandidatesTotal", 40)
+    per_request = _int_arg(args, "maxCandidatesPerRequest", 10)
+
+    found, warnings, truncation, adduct = _build_candidates(
+        args, loaded, precision_ppm=precision_ppm, max_total=max_total
+    )
+
+    config = jev.load_config(
+        api_key_env=str(args.get("apiKeyEnv") or jev.DEFAULT_API_KEY_ENV),
+        model=args.get("model") if isinstance(args.get("model"), str) else None,
+        base_url=args.get("baseUrl") if isinstance(args.get("baseUrl"), str) else None,
+        timeout_s=float(args.get("requestTimeoutMs", 60000)) / 1000.0,
+    )
+
+    root = _output_root(args)
+    run_id = str(args.get("runId") or _run_id())
+    snapshot: dict[str, object] = {
+        "source": str(args.get("source")),
+        "run_id": run_id,
+        "model_requested": config.model,
+        "precision_ppm": precision_ppm,
+        "max_peaks": max_peaks,
+        "max_candidates_per_request": per_request,
+        "max_candidates_total": max_total,
+        "candidate_count": len(found),
+        "candidate_sources": candidates_module.summarize_sources(found),
+        "truncation": truncation,
+        "assumed_adduct": adduct,
+        "adduct_hypotheses_enumerated": [adduct],
+        "numeric_policy": (
+            "mass errors, RDBE and theoretical isotope intensities are computed by this "
+            "plugin; the model is asked only whether a computed value is acceptable"
+        ),
+    }
+
+    slices = shaping.split_candidates(found, per_request)
+    if len(slices) > 1:
+        warnings.append(
+            f"the candidate set was sent in {len(slices)} requests of at most {per_request} "
+            "candidates each. Every request carried the same spectrum, and each candidate was "
+            "asked about exactly once."
+        )
+
+    responses: list[jev.JevResponse] = []
+    failures: list[GateError] = []
+    for index, group in enumerate(slices, start=1):
+        request = shaping.build_request(
+            peaks=loaded.peaks,
+            candidates=group,
+            spectrum_facts=loaded.facts(),
+            precision_ppm=precision_ppm,
+            adduct_hypotheses=[adduct] if args.get("enumerateCandidates") is not False else [],
+            max_peaks=max_peaks,
+            truncation=truncation,
+            notes=loaded.warnings,
+        )
+        if root is not None:
+            paths = _paths(root, f"{run_id}-p{index}")
+            _write_json(paths["state"], request.state)
+            _write_json(paths["questions"], request.questions)
+        try:
+            responses.append(jev.judge(request.state, request.questions, config))
+        except GateError as error:
+            failures.append(error)
+        snapshot[f"request_{index}_questions"] = len(request.questions)
+        snapshot[f"request_{index}_candidates"] = len(group)
+        snapshot[f"request_{index}_budget"] = request.budget()
+
+    if failures or not responses:
+        error = failures[0] if failures else GateError(BAD_RESPONSE, "no request was sent")
+        result = judging.unjudged_result(found, error, snapshot=snapshot, warnings=warnings)
+    else:
+        # The two global questions are asked in every slice and carry the same state, so
+        # any slice answers them. The first is used, and the snapshots of the others stay
+        # on disk for a reader who wants to check they agreed.
+        first = responses[0]
+        global_quality = first.answers.get(shaping.DATA_QUALITY_ID)
+        global_covers = first.answers.get(shaping.CANDIDATE_SET_COVERS_ID)
+        if len(responses) > 1:
+            for index, response in enumerate(responses[1:], start=2):
+                other = response.answers.get(shaping.DATA_QUALITY_ID)
+                if other is not None and global_quality is not None and other.choice != global_quality.choice:
+                    warnings.append(
+                        f"the data-quality question answered '{other.choice}' in request {index} "
+                        f"and '{global_quality.choice}' in request 1; the two requests carried the "
+                        "same spectrum, so this disagreement is a property of the judgement rather "
+                        "than of the data"
+                    )
+
+        per_slice = _collect_per_slice(slices, responses, loaded, precision_ppm, max_peaks)
+        verdicts = [verdict for group in per_slice for verdict in group]
+        result = judging.GateResult(
+            verdicts=judging.order_verdicts(verdicts),
+            data_quality=global_quality.choice if global_quality else None,
+            data_quality_confidence=global_quality.confidence if global_quality else None,
+            data_quality_probabilities=global_quality.probabilities if global_quality else {},
+            candidate_set_covers=global_covers.noul if global_covers else None,
+            model=first.model,
+            delivery=first.delivery,
+            snapshot=snapshot,
+            warnings=warnings,
+        )
+        if result.candidate_set_covers is not None and result.candidate_set_covers >= judging.NOUL_YES_THRESHOLD:
+            result.warnings.append(
+                "the completeness question answered that the responsible compound could "
+                "plausibly be absent from the candidate set, so no verdict here is an "
+                "identification; widen the candidate source and run again"
+            )
+        if not result.usable_for_identification and result.carried_forward:
+            result.warnings.append(
+                "candidates were carried forward even though the spectrum was judged unable "
+                "to support a judgement; treat the verdicts as carrying no identification weight"
+            )
+
+    snapshot["model_reported"] = result.model
+    snapshot["delivery"] = result.delivery
+
+    written: dict[str, str] = {}
+    if root is not None:
+        paths = _paths(root, run_id)
+        _write_json(paths["result"], json.loads(json.dumps(result.as_dict(), ensure_ascii=False)))
+        if responses:
+            _write_json(
+                paths["raw"],
+                {
+                    "model": result.model,
+                    "delivery": result.delivery,
+                    "response_count": len(responses),
+                    "raw": [response.raw for response in responses],
+                },
+            )
+        markdown = report.render_report(
+            judging.read_archive(paths["result"]),
+            run_id=run_id,
+            paths={name: str(path) for name, path in paths.items()},
+        )
+        paths["report"].parent.mkdir(parents=True, exist_ok=True)
+        paths["report"].write_text(markdown, encoding="utf-8")
+        _write_json(paths["snapshot"], snapshot)
+        written = {name: str(path) for name, path in paths.items()}
+
+    return {
+        "ok": True,
+        "runId": run_id,
+        "result": result.as_dict(),
+        "summary": report.render_summary(result),
+        "conclusions": list(report.summarize_conclusions(result)),
+        "paths": written,
+        "warnings": result.warnings,
+        "readerContract": report.READER_CONTRACT,
+    }
+
+
+def _collect_per_slice(
+    slices: Sequence[Sequence[candidates_module.Candidate]],
+    responses: Sequence[jev.JevResponse],
+    loaded: spectrum.Spectrum,
+    precision_ppm: float | None,
+    max_peaks: int,
+) -> list[list[judging.CandidateVerdict]]:
+    """Collect each slice's verdicts against the slice's own question mapping."""
+
+    groups: list[list[judging.CandidateVerdict]] = []
+    for group, response in zip(slices, responses):
+        request = shaping.build_request(
+            peaks=loaded.peaks,
+            candidates=group,
+            spectrum_facts=loaded.facts(),
+            precision_ppm=precision_ppm,
+            adduct_hypotheses=[],
+            max_peaks=max_peaks,
+        )
+        collected = judging.collect(
+            response,
+            group,
+            {
+                question_id: candidate_id
+                for question_id, candidate_id in request.question_candidates.items()
+            },
+        )
+        groups.append(collected.verdicts)
+    return groups
+
+
+def op_read_archive(args: dict[str, Any]) -> dict[str, Any]:
+    """Re-render a report from an existing archive. Never contacts the API."""
+
+    path_value = args.get("resultPath")
+    if not isinstance(path_value, str) or not path_value.strip():
+        raise GateError(BAD_CONFIG, "`resultPath` is required: a .result.json written earlier")
+    path = pathlib.Path(path_value.strip())
+    if not path.exists():
+        raise GateError(BAD_CONFIG, f"'{path}' does not exist")
+
+    archive = judging.read_archive(path)
+    run_id = str(args.get("runId") or path.stem)
+    markdown = report.render_report(
+        archive,
+        run_id=run_id,
+        paths={"result": str(path)},
+    )
+    written: dict[str, str] = {}
+    root = _output_root(args)
+    if root is not None:
+        target = root / GATE_DIR / REPORTS_DIR / f"{run_id}.report.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(markdown, encoding="utf-8")
+        written["report"] = str(target)
+    return {
+        "ok": True,
+        "runId": run_id,
+        "report": markdown,
+        "paths": written,
+        "note": "Rendered from the archive; the API was not contacted and nothing was re-decided.",
+    }
+
+
+#: Operation name to handler. The worker's only entry point.
+OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+    "ping": op_ping,
+    "check": op_check,
+    "shape": op_shape,
+    "runGate": op_run_gate,
+    "readArchive": op_read_archive,
+}

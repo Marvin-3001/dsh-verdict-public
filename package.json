@@ -1,0 +1,52 @@
+{
+  "name": "dsh-gate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TypeSafe (Jev) closed-set judgement gate for mass spectra: an auditable candidate set in, a reproducible verdict archive out",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "mass-spectrometry",
+    "typesafe",
+    "jev",
+    "confidence",
+    "mzml"
+  ],
+  "files": [
+    "lib",
+    "python",
+    "tools",
+    "cordis.patch.yml",
+    "README.md",
+    "DEVELOPMENT.md",
+    "LICENSE",
+    "!python/**/__pycache__",
+    "!python/**/*.pyc"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "test:python": "python -m unittest discover -s tests/python -p \"test_*.py\"",
+    "test:node": "node tests/node/plugin.test.mjs",
+    "test": "npm run test:python && npm run test:node"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.2",
+    "@deepseek-ai/dsh-subprocess": "^0.1.2-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.1.2-rc.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "^4.0.2",
+    "@deepseek-ai/dsh-subprocess": "^0.1.2-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.1.2-rc.1"
+  }
+}

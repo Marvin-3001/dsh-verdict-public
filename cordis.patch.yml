@@ -1,0 +1,52 @@
+# dsh-gate bundle layer: inserts the plugin row into a profile.
+#
+# Only deployment-independent defaults live here, so this file stays portable and
+# the plugin repo contains no machine-specific absolute paths and no API key.
+# Values that differ per machine — the interpreter and the pinned quality accuracy —
+# belong in the consuming profile's own cordis.patch.yml, which overrides this row:
+#
+#   # ~/.dsh/profiles/<profile>/cordis.patch.yml
+#   - id: gate
+#     config:
+#       pythonPath: <plugin>/.venv/Scripts/python.exe
+#       precisionPpm: 3
+#
+# The API key NEVER goes here. This plugin reads it from an environment variable
+# (default TYPESAFE_API_KEY), which you can set in the shell, in the profile, or in
+# a .env file next to this plugin's package.json. See README.md "配置 API key".
+#
+# A patch replaces this whole `config` block, so a deployment that overrides the
+# row must restate every key it still wants.
+#
+# Every key below is read by lib/index.js `resolveConfig`; nothing here is decorative.
+- insert:
+    - id: gate
+      name: dsh-gate
+      config:
+        # Name of the environment variable holding the TypeSafe API key. The key
+        # itself is never read from this file.
+        apiKeyEnv: TYPESAFE_API_KEY
+        # Model that answers the questions. Pin the versioned id (e.g. jev-1.13.0)
+        # once you have tuned any threshold against it: an alias moves with new
+        # releases, so answers behind it can change without a change on your side.
+        # The response's own `model` field is recorded in every archive either way.
+        model: jev-latest
+        # Bound on one Jev call. The API is stateless HTTP, so this is far shorter
+        # than the NIST search deadline.
+        requestTimeoutMs: 60000
+        # Candidates packed into one request. Each candidate becomes one question,
+        # and every question sees the same state; see DEVELOPMENT.md for the token
+        # arithmetic behind this default.
+        maxCandidatesPerRequest: 10
+        # Total candidates considered. Beyond this the list is truncated, and the
+        # count that was dropped is written into the snapshot and the report.
+        maxCandidatesTotal: 40
+        # Peaks quoted in the state, strongest first, normalised to the base peak.
+        maxPeaks: 20
+        # Grace period for terminating the Python worker's process tree.
+        graceMs: 5000
+        # NOT set here on purpose: `precisionPpm` is the acquisition's mass accuracy
+        # in ppm. The enumeration source (B path) refuses to run without it, because
+        # enumerating elemental compositions from unit-resolution masses is
+        # meaningless. Set it in the consuming profile for accurate-mass data.
+        autoTuneEnv: false

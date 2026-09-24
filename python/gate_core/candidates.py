@@ -1,0 +1,497 @@
+"""Building the closed candidate set — the plugin's first line of defence.
+
+A judgement is only worth anything if the thing being judged exists. This module is
+therefore the **only** place a candidate can enter the system, and it admits exactly
+two sources:
+
+``nist_hit``
+    A row of a ``hits.csv`` written by the sibling ``dsh-nist`` plugin. Reproducible:
+    the NIST result file, the MSP query and the parameter snapshot all exist on disk.
+
+``enumerated``
+    An elemental composition derived from the observed precursor m/z by
+    :mod:`gate_core.chemistry`. Reproducible: the bounds and tolerance are code.
+
+There is deliberately no third source. In particular **no language model produces a
+candidate here**: a candidate invented by one model and then "confirmed" with high
+confidence by another is a three-stage pipeline in which every stage looks correct and
+the conclusion is wrong, which is the hardest kind of error to find later.
+
+Every candidate carries ``source`` into the state and the report, so a reader can
+always tell where a suggestion came from.
+"""
+
+from __future__ import annotations
+
+import csv
+import pathlib
+from dataclasses import dataclass, field
+from typing import Iterable, Sequence
+
+from . import chemistry
+from .errors import (
+    GateError,
+    BAD_RESPONSE,
+    NO_CANDIDATES,
+    PRECISION_REQUIRED,
+    UNSUPPORTED_INPUT,
+)
+
+#: Candidate source labels. These strings reach the model, the archive and the report,
+#: so they are part of the contract.
+SOURCE_NIST_HIT = "nist_hit"
+SOURCE_ENUMERATED = "enumerated"
+
+#: The adduct a supplied precursor m/z is taken to be. Positive-mode protonation is the common
+#: case; a deployment acquiring in another mode states its own through the `adduct` argument.
+DEFAULT_ADDUCT = "[M+H]+"
+
+#: Column names of the hit table written by ``dsh-nist``.
+NIST_HIT_COLUMNS = (
+    "rank",
+    "match",
+    "reverse_match",
+    "probability",
+    "name",
+    "cas",
+    "formula",
+    "mw",
+    "library",
+    "library_id",
+    "retention_index",
+)
+
+
+@dataclass
+class Candidate:
+    """One member of the closed candidate set, with every number already computed.
+
+    ``mass_error_ppm`` and ``rdbe`` are computed here rather than by the model: a
+    model asked to subtract two masses produces a fluent wrong number, and that
+    number then supports a wrong verdict. The model is asked only whether a
+    computed value is acceptable in context.
+    """
+
+    candidate_id: str
+    source: str
+    label: str
+    formula: str | None = None
+    library: str | None = None
+    neutral_mass: float | None = None
+    mass_error_ppm: float | None = None
+    rdbe: float | None = None
+    isotope_observed: dict[str, float] | None = None
+    isotope_theory: dict[str, float] | None = None
+    mass_error_ppm_by_adduct: dict[str, float] = field(default_factory=dict)
+    #: Which adduct `mass_error_ppm` was computed against. Recorded so the number is
+    #: interpretable: an error is only meaningful relative to a stated ion.
+    assumed_adduct: str | None = None
+    library_rank: int | None = None
+    library_match: float | None = None
+    library_probability: float | None = None
+    library_retention_index: float | None = None
+    notes: list[str] = field(default_factory=list)
+
+    def as_state(self) -> dict[str, object]:
+        """The candidate as it appears in the ``state``.
+
+        Absent facts are omitted rather than filled with placeholders: a ``null`` in
+        the state invites the model to reason about the absence, and no field is
+        present that the code did not actually compute.
+        """
+
+        value: dict[str, object] = {
+            "candidate_id": self.candidate_id,
+            "source": self.source,
+            "label": self.label,
+        }
+        if self.formula is not None:
+            value["formula"] = self.formula
+        if self.library is not None:
+            value["library"] = self.library
+        if self.neutral_mass is not None:
+            value["neutral_mass"] = round(self.neutral_mass, 6)
+        if self.mass_error_ppm is not None:
+            value["mass_error_ppm"] = round(self.mass_error_ppm, 2)
+        if self.assumed_adduct is not None:
+            value["assumed_adduct"] = self.assumed_adduct
+        if self.rdbe is not None:
+            value["rdbe"] = round(self.rdbe, 2)
+        if self.isotope_theory is not None:
+            value["isotope_theory"] = {
+                key: round(number, 4) for key, number in self.isotope_theory.items()
+            }
+        if self.isotope_observed is not None:
+            value["isotope_observed"] = {
+                key: round(number, 4) for key, number in self.isotope_observed.items()
+            }
+        if self.mass_error_ppm_by_adduct:
+            value["mass_error_ppm_by_adduct"] = {
+                label: round(number, 2)
+                for label, number in self.mass_error_ppm_by_adduct.items()
+            }
+        if self.library_rank is not None:
+            value["library_rank"] = self.library_rank
+        if self.library_match is not None:
+            value["library_match"] = round(self.library_match, 1)
+        if self.library_probability is not None:
+            value["library_probability"] = round(self.library_probability, 2)
+        if self.library_retention_index is not None:
+            value["library_retention_index"] = round(self.library_retention_index, 1)
+        if self.notes:
+            value["notes"] = list(self.notes)
+        return value
+
+
+def _number(text: object) -> float | None:
+    """Parse an optional numeric field, returning ``None`` for a blank or a dash."""
+
+    if text is None:
+        return None
+    stripped = str(text).strip()
+    if stripped in ("", "-", "—", "None"):
+        return None
+    try:
+        return float(stripped)
+    except ValueError:
+        return None
+
+
+def _integer(text: object) -> int | None:
+    value = _number(text)
+    return None if value is None else int(value)
+
+
+def _assign_ids(candidates: list[Candidate]) -> list[Candidate]:
+    """Give every candidate a stable, regular id: ``cand_001``, ``cand_002``, …
+
+    The ids are generated, never chosen by a model, because each one becomes a
+    question id and therefore a key in the answer map. A model-chosen id could not be
+    matched back to a candidate with certainty.
+    """
+
+    for index, candidate in enumerate(candidates, start=1):
+        candidate.candidate_id = f"cand_{index:03d}"
+    return candidates
+
+
+def load_nist_hits(
+    path: pathlib.Path,
+    *,
+    precursor_mz: float | None = None,
+    adduct: str = DEFAULT_ADDUCT,
+) -> list[Candidate]:
+    """Read a ``hits.csv`` written by the sibling ``dsh-nist`` plugin.
+
+    A hit whose formula the library records gets its neutral mass, RDBE, theoretical
+    isotope pattern and — when a precursor m/z is supplied — its mass error computed
+    here. A hit with no formula is still carried, with those fields absent and a note
+    saying so, because dropping it would silently shrink the candidate set.
+
+    **The mass error is computed against one stated adduct**, not against the best of
+    several. Taking the smallest absolute error across five hypothetical adducts lets a
+    candidate through on whichever hypothesis flattered it — a five-way multiple comparison
+    collapsed into one number, which then carries a judgement it has not earned. The adduct
+    is a property of the acquisition, so the caller states it, and it is recorded on every
+    candidate.
+
+    Args:
+        path: the hit table.
+        precursor_mz: observed precursor m/z. Treated as the ion of ``adduct``.
+        adduct: the adduct ``precursor_mz`` refers to. Defaults to ``[M+H]+``.
+
+    Raises:
+        GateError: with ``UNSUPPORTED_INPUT`` if the header is not a hit table, or
+            ``NO_CANDIDATES`` if every row is unusable.
+    """
+
+    if not path.exists():
+        raise GateError(UNSUPPORTED_INPUT, f"hit table '{path}' does not exist")
+    chemistry.adduct_mass(adduct)  # refuses an unknown label before any file work
+
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        header = reader.fieldnames or []
+        missing = [column for column in ("name", "formula") if column not in header]
+        if missing:
+            raise GateError(
+                UNSUPPORTED_INPUT,
+                f"'{path}' is not a NIST hit table: it has no {', '.join(missing)} column. "
+                f"Expected columns: {', '.join(NIST_HIT_COLUMNS)}.",
+            )
+        rows = list(reader)
+
+    candidates: list[Candidate] = []
+    for row in rows:
+        name = (row.get("name") or "").strip()
+        formula_text = (row.get("formula") or "").strip()
+        if not name and not formula_text:
+            continue
+
+        candidate = Candidate(
+            candidate_id="",
+            source=SOURCE_NIST_HIT,
+            label=name or formula_text,
+            formula=formula_text or None,
+            library=(row.get("library") or "").strip() or None,
+            library_rank=_integer(row.get("rank")),
+            library_match=_number(row.get("match")),
+            library_probability=_number(row.get("probability")),
+            library_retention_index=_number(row.get("retention_index")),
+        )
+
+        if formula_text:
+            try:
+                species = chemistry.Formula.parse(formula_text)
+            except ValueError as error:
+                candidate.notes.append(f"formula not usable: {error}")
+            else:
+                candidate.formula = str(species)
+                candidate.neutral_mass = chemistry.monoisotopic_mass(species)
+                candidate.rdbe = chemistry.rdbe(species)
+                pattern = chemistry.isotope_pattern(species)
+                candidate.isotope_theory = pattern.as_dict()
+                if precursor_mz is not None:
+                    target = chemistry.neutral_mass_from_precursor(precursor_mz, adduct)
+                    candidate.assumed_adduct = adduct
+                    candidate.mass_error_ppm = chemistry.mass_error_ppm(
+                        candidate.neutral_mass, target
+                    )
+                    candidate.mass_error_ppm_by_adduct = {adduct: candidate.mass_error_ppm}
+        else:
+            candidate.notes.append(
+                "the library records no formula for this hit, so no exact mass, RDBE or "
+                "theoretical isotope pattern could be computed"
+            )
+
+        candidates.append(candidate)
+
+    if not candidates:
+        raise GateError(
+            NO_CANDIDATES,
+            f"'{path}' contains no usable hit row; the report cannot judge an empty candidate set",
+        )
+    return _assign_ids(candidates)
+
+
+def enumerate_candidates(
+    precursor_mz: float,
+    precision_ppm: float | None,
+    *,
+    adducts: Sequence[str] | None = None,
+    require_integer_rdbe: bool = False,
+    include_isotope_theory: bool = True,
+) -> list[Candidate]:
+    """Derive elemental compositions from an observed precursor m/z.
+
+    This is the ``enumerated`` source. It **refuses to run without a stated mass
+    accuracy**: from a unit-resolution mass the tolerance window admits hundreds of
+    compositions, so an enumeration would produce a candidate set that looks thorough
+    and means nothing.
+
+    Args:
+        precursor_mz: observed precursor m/z.
+        precision_ppm: the acquisition's mass accuracy. ``None`` is refused.
+        adducts: adduct hypotheses; defaults to every adduct known.
+        require_integer_rdbe: keep only closed-shell-consistent compositions.
+        include_isotope_theory: compute the theoretical isotope pattern per candidate.
+
+    Raises:
+        GateError: with ``PRECISION_REQUIRED`` when no accuracy is stated, or
+            ``NO_CANDIDATES`` when the enumeration yields nothing.
+    """
+
+    if precision_ppm is None:
+        raise GateError(
+            PRECISION_REQUIRED,
+            "enumerating elemental compositions needs the acquisition's mass accuracy in "
+            "ppm, and none is configured. A unit-resolution mass cannot constrain a "
+            "composition, so this source refuses to run rather than offer a candidate set "
+            "whose size means nothing. Set `precisionPpm` in the plugin configuration for "
+            "accurate-mass data, or use a NIST hit table as the candidate source.",
+        )
+
+    labels = (
+        list(adducts)
+        if adducts is not None
+        else list(chemistry.DEFAULT_ENUMERATION_ADDUCTS)
+    )
+
+    try:
+        enumerated = chemistry.enumerate_from_precursor(
+            precursor_mz,
+            precision_ppm,
+            adducts=labels,
+            require_integer_rdbe=require_integer_rdbe,
+        )
+    except ValueError as error:
+        message = str(error)
+        if "compositions" in message:
+            # The search hit its visit budget, so nothing was established either way.
+            # Reporting that as "no candidate" is the honest reading: a set that could
+            # not be enumerated is empty as far as any downstream judgement is concerned,
+            # and the message tells the caller which knob to turn.
+            raise GateError(
+                NO_CANDIDATES,
+                f"{message}. A narrow tolerance is not the problem — it is the number of "
+                "element bounds being searched. Reduce the element bounds, or supply a hit "
+                "table as the candidate source.",
+            ) from error
+        raise GateError(PRECISION_REQUIRED, message) from error
+
+    candidates: list[Candidate] = []
+    for item in enumerated:
+        candidate = Candidate(
+            candidate_id="",
+            source=SOURCE_ENUMERATED,
+            label=item.formula,
+            formula=item.formula,
+            neutral_mass=item.neutral_mass,
+            rdbe=item.rdbe,
+            mass_error_ppm_by_adduct=dict(item.mass_error_ppm_by_adduct),
+            mass_error_ppm=(
+                min(item.mass_error_ppm_by_adduct.values(), key=abs)
+                if item.mass_error_ppm_by_adduct
+                else None
+            ),
+        )
+        if include_isotope_theory:
+            candidate.isotope_theory = item.isotope.as_dict()
+        candidates.append(candidate)
+
+    if not candidates:
+        raise GateError(
+            NO_CANDIDATES,
+            f"no elemental composition lies within {precision_ppm} ppm of the precursor "
+            f"m/z {precursor_mz} under any adduct hypothesis. Widen `precisionPpm`, widen "
+            "the element bounds, or supply a hit table as the candidate source.",
+        )
+    return _assign_ids(candidates)
+
+
+def merge_candidates(*groups: Iterable[Candidate], limit: int | None = None) -> tuple[list[Candidate], int]:
+    """Merge candidate groups, keeping one entry per distinct formula.
+
+    A composition reachable from both sources appears once, keeping the ``nist_hit``
+    entry (it carries a library name and rank that the enumerated one cannot) and
+    noting that it was also enumerated. The sources are recorded on the candidate, so
+    a reader can see where it came from.
+
+    Args:
+        groups: candidate groups, highest-priority source first.
+        limit: maximum candidates to keep. Anything beyond it is dropped and counted.
+
+    Returns:
+        ``(candidates, dropped)`` where ``dropped`` is how many were left out because
+        of ``limit``. The count is reported rather than swallowed: a silently truncated
+        candidate set is a judgement about a set the reader believes was complete.
+    """
+
+    merged: list[Candidate] = []
+    seen: dict[str, Candidate] = {}
+    for group in groups:
+        for candidate in group:
+            key = (candidate.formula or candidate.label).strip().lower()
+            existing = seen.get(key)
+            if existing is None:
+                seen[key] = candidate
+                merged.append(candidate)
+                continue
+            if existing.source != candidate.source:
+                existing.notes.append(
+                    f"also produced by the {candidate.source} source"
+                )
+
+    dropped = 0
+    if limit is not None and len(merged) > limit:
+        # Order by the best available mass error, then by library rank, so the kept
+        # subset is the most defensible one rather than an arbitrary prefix.
+        merged.sort(key=_merge_order)
+        dropped = len(merged) - limit
+        merged = merged[:limit]
+
+    return _assign_ids(merged), dropped
+
+
+def _merge_order(candidate: Candidate) -> tuple[float, float, int]:
+    """Sort key for truncation: closest mass error first, then best library rank."""
+
+    error = abs(candidate.mass_error_ppm) if candidate.mass_error_ppm is not None else float("inf")
+    rank = candidate.library_rank if candidate.library_rank is not None else 10_000
+    return (error, float(rank), len(candidate.notes))
+
+
+def summarize_sources(candidates: Sequence[Candidate]) -> dict[str, int]:
+    """How many candidates came from each source, for the report and the snapshot."""
+
+    counts: dict[str, int] = {}
+    for candidate in candidates:
+        counts[candidate.source] = counts.get(candidate.source, 0) + 1
+    return counts
+
+
+def observed_isotope_from_peaks(
+    peaks: Sequence[tuple[float, float]],
+    monoisotopic_mz: float | None,
+    *,
+    tolerance_da: float = 0.6,
+) -> dict[str, float] | None:
+    """Read M+1 and M+2 intensities off a peak list, relative to the M+0 peak.
+
+    The observed counterpart of :meth:`chemistry.IsotopePattern.as_dict`, so the model
+    compares two numbers that mean the same thing.
+
+    This is a **crude** reading and is labelled as such wherever it is used: it sums
+    whatever peaks fall in a window one and two nominal daltons above
+    ``monoisotopic_mz``, which at unit resolution mixes isotope peaks with fragments.
+    It returns ``None`` when there is no monoisotopic peak to be relative to, rather
+    than inventing one.
+
+    Args:
+        peaks: ``(mz, intensity)`` pairs.
+        monoisotopic_mz: the m/z taken to be M+0, normally identified by the caller.
+        tolerance_da: half-width of the window around each nominal mass.
+    """
+
+    if monoisotopic_mz is None or not peaks:
+        return None
+    base = None
+    for mz, intensity in peaks:
+        if abs(mz - monoisotopic_mz) <= tolerance_da and intensity > 0:
+            base = intensity if base is None else max(base, intensity)
+    if not base:
+        return None
+
+    def window(offset: int) -> float:
+        target = monoisotopic_mz + offset
+        total = 0.0
+        for mz, intensity in peaks:
+            if abs(mz - target) <= tolerance_da:
+                total += intensity
+        return total / base if base else 0.0
+
+    return {"m_plus_1": window(1), "m_plus_2": window(2)}
+
+
+def highest_mass_plausible_molecular_ion(
+    peaks: Sequence[tuple[float, float]],
+    *,
+    relative_floor: float = 0.01,
+) -> float | None:
+    """Guess the molecular ion as the heaviest peak above a fraction of the base peak.
+
+    Present for EI data, where the library hit is a neutral molecule and the only
+    observable to compare its exact mass against is the molecular ion in the spectrum.
+
+    This is a heuristic and is reported as one: it can pick a fragment, an impurity or
+    an adduct. It returns ``None`` rather than a guess when nothing clears the floor.
+    """
+
+    if not peaks:
+        return None
+    base = max(intensity for _mz, intensity in peaks)
+    if base <= 0:
+        return None
+    floor = base * relative_floor
+    candidates = [mz for mz, intensity in peaks if intensity >= floor]
+    return max(candidates) if candidates else None
