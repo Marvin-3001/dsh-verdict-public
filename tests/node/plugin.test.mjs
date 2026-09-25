@@ -401,6 +401,59 @@ test('a huge payload is truncated with a pointer to the files', async () => {
   assert.ok(block.text.length < 9000, `rendered ${block.text.length} characters`)
 })
 
+test('gate_read renders the report itself, not the envelope around it', async () => {
+  const bridge = makeFakeBridge()
+  bridge.readArchive = async (args) => {
+    bridge.calls.push({ op: 'readArchive', args })
+    return {
+      ok: true,
+      runId: 'g20260925-145447',
+      report: '# Verdict table\n\n| candidate | verdict |\n| --- | --- |\n| cand_001 | carry_forward |\n',
+      paths: { report: 'out/gate/reports/g20260925-145447.report.md' },
+      note: 'Rendered from the archive; the API was not contacted and nothing was re-decided.',
+    }
+  }
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const read = tools.find((tool) => tool.name === READ_TOOL_NAME)
+  const value = await read.execute({ resultPath: 'x.result.json' }, {})
+  const rendered = read.output.render({}, value)
+
+  assert.ok(Array.isArray(rendered), `render must return content blocks, got ${typeof rendered}`)
+  const [block] = rendered
+  assert.equal(block.type, 'text')
+  assert.match(block.text, /gate_read: report for 'g20260925-145447'/)
+  assert.match(block.text, /carry_forward/)
+  // The markdown must arrive as markdown, not as escaped JSON inside a larger envelope.
+  assert.doesNotMatch(block.text, /\\n/)
+})
+
+test('every tool renders content blocks, whatever the worker returns', async () => {
+  // The harness writes `render`'s return value straight into the session log as
+  // `tool-result.content`, and every reader of that log expects an array of content
+  // blocks. A `render` that returns a bare string therefore does not merely look wrong:
+  // it writes an unreadable event, and the session it belongs to can no longer be
+  // resumed or referenced. `gate_read` shipped that way once, so the contract is
+  // asserted here for all four tools rather than for the one that broke.
+  const values = {
+    [CHECK_TOOL_NAME]: { ok: true, checks: [{ status: 'pass', name: 'api key' }] },
+    [PREPARE_TOOL_NAME]: { ok: true, sent: false, state: {}, questions: {}, candidateCount: 0, budget: {} },
+    [JUDGE_TOOL_NAME]: { ok: true, runId: 'g1', result: { verdicts: [] } },
+    [READ_TOOL_NAME]: { ok: true, runId: 'g1', report: '# report' },
+  }
+  const tools = buildTools(makeFakeBridge(), makeConfig(), undefined)
+  assert.deepEqual(tools.map((tool) => tool.name), EXPECTED_TOOLS)
+
+  for (const tool of tools) {
+    const rendered = tool.output.render({}, values[tool.name])
+    assert.ok(Array.isArray(rendered), `${tool.name}: render must return an array, got ${typeof rendered}`)
+    assert.ok(rendered.length > 0, `${tool.name}: rendered nothing`)
+    for (const block of rendered) {
+      assert.equal(block.type, 'text', `${tool.name}: every block must be a text block`)
+      assert.equal(typeof block.text, 'string', `${tool.name}: every block must carry text`)
+    }
+  }
+})
+
 // --------------------------------------------------------------------------- //
 // The worker seam
 // --------------------------------------------------------------------------- //

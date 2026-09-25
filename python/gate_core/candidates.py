@@ -90,6 +90,11 @@ class Candidate:
     library_match: float | None = None
     library_probability: float | None = None
     library_retention_index: float | None = None
+    #: Position in the source the candidate came from — for a library hit, the rank the library
+    #: reported. This is the **baseline** a judgement is measured against: without it a reader
+    #: cannot tell whether the gate changed anything, which is the only question that decides
+    #: whether running the gate was worth it.
+    source_order: int | None = None
     notes: list[str] = field(default_factory=list)
 
     def as_state(self) -> dict[str, object]:
@@ -271,6 +276,23 @@ def load_nist_hits(
             NO_CANDIDATES,
             f"'{path}' contains no usable hit row; the report cannot judge an empty candidate set",
         )
+
+    # The baseline: the order the library itself proposed, best first. `rank` is used when the
+    # table carries it, otherwise the file order is taken as the ranking - which is what
+    # `dsh-nist` writes. Assigning it here rather than in the caller keeps it a property of the
+    # source, so nothing downstream can accidentally recompute it from a different key.
+    for position, candidate in enumerate(
+        sorted(
+            candidates,
+            key=lambda c: (
+                c.library_rank if c.library_rank is not None else 10_000,
+                -(c.library_match if c.library_match is not None else -1.0),
+                -(c.library_probability if c.library_probability is not None else -1.0),
+            ),
+        ),
+        start=1,
+    ):
+        candidate.source_order = position
     return _assign_ids(candidates)
 
 
@@ -388,10 +410,24 @@ def merge_candidates(*groups: Iterable[Candidate], limit: int | None = None) -> 
     """
 
     merged: list[Candidate] = []
-    seen: dict[str, Candidate] = {}
+    seen: dict[tuple[str, str], Candidate] = {}
     for group in groups:
         for candidate in group:
-            key = (candidate.formula or candidate.label).strip().lower()
+            # De-duplication is by **(label, formula)** and never by formula alone.
+            #
+            # Two library hits that share a formula are structural isomers - C6H6 is both benzene
+            # and 1,5-hexadiyne - separate compounds with separate spectra. Collapsing them on the
+            # formula dropped a candidate silently, and because mass and isotope evidence cannot
+            # tell isomers apart, the dropped one was unrecoverable from anything else downstream.
+            #
+            # The label is part of the key because that is what makes two rows *the same
+            # candidate* rather than two candidates that happen to share a composition. A library
+            # hit and an enumerated composition of the same formula therefore both survive: their
+            # labels differ, and nothing here is entitled to declare them the same compound.
+            key = (
+                candidate.label.strip().lower(),
+                (candidate.formula or "").strip().lower(),
+            )
             existing = seen.get(key)
             if existing is None:
                 seen[key] = candidate

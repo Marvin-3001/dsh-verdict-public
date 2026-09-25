@@ -200,21 +200,59 @@ class EnumeratedSource(unittest.TestCase):
 
 
 class Merging(unittest.TestCase):
-    def test_one_entry_per_formula_across_sources(self) -> None:
+    def test_structural_isomers_are_both_kept(self) -> None:
+        """C6H6 is benzene *and* 1,5-hexadiyne. Collapsing on the formula silently lost one.
+
+        This is the case that made the old key wrong: mass, RDBE and isotope envelope are all
+        identical for isomers, so a candidate dropped here could not be recovered from anything
+        else in the pipeline.
+        """
+
+        path = write_hits(
+            [
+                '1,782,782,75.25,"1,5-Hexadiyne",628-16-0,C6H6,78,replib,1,0',
+                '2,635,635,2.69,"1,5-Hexadien-3-yne",821-08-9,C6H6,78,mainlib,2,0',
+            ]
+        )
+        found = candidates.load_nist_hits(path)
+        self.assertEqual(len(found), 2)
+        self.assertEqual([c.label for c in found], ["1,5-Hexadiyne", "1,5-Hexadien-3-yne"])
+        merged, dropped = candidates.merge_candidates(found)
+        self.assertEqual(len(merged), 2, "both isomers must survive the merge")
+        self.assertEqual(dropped, 0)
+        self.assertEqual(sorted(c.formula for c in merged), ["C6H6", "C6H6"])
+
+    def test_a_library_hit_and_an_enumerated_composition_are_not_merged(self) -> None:
+        """They share a formula but not a label, and nothing may call them the same compound."""
+
         from_hits = candidates.load_nist_hits(
-            write_hits(["1,800,850,55.50,X,0,C5H2Cl3N,181,mainlib,1,0"])
+            write_hits(["1,800,850,55.50,Some name,0,C5H2Cl3N,181,mainlib,1,0"])
         )
         neutral = chemistry.monoisotopic_mass("C5H2Cl3N")
         enumerated = candidates.enumerate_candidates(
             neutral + chemistry.PROTON_MASS, 3.0, adducts=["[M+H]+"]
         )
-        merged, dropped = candidates.merge_candidates(from_hits, enumerated)
-        formulas = [c.formula for c in merged]
-        self.assertEqual(len(formulas), len(set(formulas)))
+        same = [c for c in enumerated if c.formula == "C5H2Cl3N"][:1]
+        self.assertTrue(same, "the composition should have been enumerated")
+        merged, dropped = candidates.merge_candidates(from_hits, same)
         self.assertEqual(dropped, 0)
-        kept = next(c for c in merged if c.formula == "C5H2Cl3N")
-        self.assertEqual(kept.source, candidates.SOURCE_NIST_HIT)
-        self.assertTrue(any("enumerated" in note for note in kept.notes))
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(len({c.label for c in merged}), 2)
+
+    def test_the_baseline_order_is_the_librarys_own(self) -> None:
+        """The rank the library reported is what a judgement gets compared against."""
+
+        path = write_hits(
+            [
+                "1,782,782,75.25,first,0,C6H6,78,replib,1,0",
+                "2,635,635,2.69,second,0,C6H6,78,mainlib,2,0",
+                "3,500,500,1.00,third,0,C5H2Cl3N,181,mainlib,3,0",
+            ]
+        )
+        found = {c.label: c for c in candidates.load_nist_hits(path)}
+        self.assertEqual(found["first"].source_order, 1)
+        self.assertEqual(found["second"].source_order, 2)
+        self.assertEqual(found["third"].source_order, 3)
 
     def test_truncation_is_counted_not_hidden(self) -> None:
         enumerated = candidates.enumerate_candidates(180.9260, 20.0, adducts=["[M+H]+"])

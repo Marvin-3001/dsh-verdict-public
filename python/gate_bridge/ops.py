@@ -107,11 +107,28 @@ def _spectrum_args(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _load_spectrum(args: dict[str, Any]) -> spectrum.Spectrum:
+    """Read the spectrum and record its MS level, which decides what evidence is measurable.
+
+    The level has to come from somewhere. An mzML file states it per scan; a peak CSV cannot carry
+    it, which is why `msLevel` is an explicit argument. Without this the level stayed unset for
+    every peak-CSV input, and an MS2 product-ion spectrum was then treated as MS1 - which is how a
+    theoretical precursor isotope pattern came to be compared against a product-ion peak list.
+    """
+
     source = args.get("source")
     if not isinstance(source, str) or not source.strip():
         raise GateError(BAD_CONFIG, "`source` is required: an mzML file or a peak CSV")
     path = pathlib.Path(source.strip())
-    return spectrum.read_spectrum(path, **_spectrum_args(args))
+    loaded = spectrum.read_spectrum(path, **_spectrum_args(args))
+
+    declared = args.get("msLevel")
+    if isinstance(declared, int) and declared >= 1 and loaded.ms_level is None:
+        loaded.ms_level = declared
+        loaded.warnings.append(
+            f"the MS level was taken from the call (msLevel={declared}); a peak CSV cannot carry "
+            "it, and it decides whether the precursor isotope envelope is measurable at all"
+        )
+    return loaded
 
 
 def _build_candidates(
@@ -120,15 +137,22 @@ def _build_candidates(
     *,
     precision_ppm: float | None,
     max_total: int,
-) -> tuple[list[candidates_module.Candidate], list[str], dict[str, object] | None, str]:
+) -> tuple[
+    list[candidates_module.Candidate],
+    list[str],
+    dict[str, object] | None,
+    str,
+    dict[str, dict[str, object]],
+]:
     """Build the closed candidate set from whichever sources were given.
 
-    Returns the candidates, warnings, a truncation record when the total limit cut the set
-    down, and the adduct that was actually used — which the caller needs, because it is what
-    the mass errors mean and it belongs in the state and the snapshot. Any source that was
-    named but unusable raises, rather than being skipped: a candidate set that is quietly
-    smaller than the caller asked for is a judgement about a set the reader believes was
-    complete.
+    Returns the candidates, warnings, a truncation record when the total limit cut the set down,
+    the adduct that was actually used, and the evidence-availability map. The caller needs all of
+    the last three: the adduct is what the mass errors mean, and the availability map says which
+    kinds of evidence could be measured at all, which belongs in the state, the snapshot and the
+    report. Any source that was named but unusable raises, rather than being skipped: a candidate
+    set that is quietly smaller than the caller asked for is a judgement about a set the reader
+    believes was complete.
     """
 
     warnings: list[str] = []
@@ -213,42 +237,67 @@ def _build_candidates(
             "about the retained set, not about every candidate that was found."
         )
 
+    # Which kinds of evidence this spectrum can actually support. Computed once, recorded in the
+    # state and in the snapshot, and used to decide what may be measured below.
+    #
+    # The rule this enforces: an unavailable measurement is reported as unavailable, never as a
+    # number. The mistake it exists to prevent is a real one - a candidate's *precursor* isotope
+    # pattern was compared against an MS2 product-ion spectrum, nothing was found at those m/z
+    # values, and the candidate was rejected for "isotope mismatch". That mismatch occurs for
+    # every candidate, so it carried no information, and it still decided a verdict.
+    precursor_for_evidence = args.get("precursorMz")
+    if precursor_for_evidence is None:
+        precursor_for_evidence = loaded.precursor_mz
+    precursor_for_evidence = (
+        float(precursor_for_evidence) if precursor_for_evidence is not None else None
+    )
+    evidence = loaded.evidence_availability(
+        precision_ppm=precision_ppm, precursor_mz=precursor_for_evidence
+    )
+    # An unresolved ambiguity about the MS level is raised where a reader will see it, not left
+    # buried in the state: it decides whether the isotope reading means anything.
+    caveat = evidence.get("isotope", {}).get("caveat")
+    if isinstance(caveat, str):
+        warnings.append(caveat)
+
     # The isotope envelope, anchored on the precursor ion.
     #
-    # Two earlier versions of this were wrong in opposite directions, and the second mistake is the
-    # instructive one:
+    # Two earlier versions of this were wrong in opposite directions, and both mistakes are
+    # instructive:
     #
     #   1. anchored on the *base peak* - on a real EI spectrum that reported M+1 = 0.0, because the
     #      base peak was a fragment, so the "M+1" it measured was just the next fragment up;
     #   2. anchored on the precursor but *only when the precursor was the base peak* - that threw
-    #      away the best evidence on a real MS/MS spectrum, where the base peak was a product ion
-    #      36 % of the precursor. The compound's own isotope envelope was right there in the peak
-    #      list and the rule refused to read it.
+    #      away usable evidence on a spectrum where the precursor was a minor peak.
     #
-    # The defensible rule: measure from the peak at the precursor m/z, provided that peak is
-    # actually present with meaningful intensity. That works whether the precursor is the base peak
-    # (MS1) or a minor peak among products (MS2), and it refuses when the precursor is absent from
-    # the scan - which is the normal case for an EI spectrum, where nothing in the peak list
-    # identifies the molecular ion.
+    # The defensible rule has two parts, and the second is the one that is easy to miss:
+    #
+    #   * measure from the peak at the precursor m/z, provided that peak is present with
+    #     meaningful intensity - the arbitrary "must be the base peak" test is dropped;
+    #   * only when the precursor ion is the *intact* molecule, which means MS1. In an MS2
+    #     product-ion spectrum the peak at the precursor m/z is a fragment - a neutral loss one or
+    #     two daltons down will sit right inside the M+1 window - so its envelope belongs to that
+    #     fragment's composition, not to the candidate's. Measuring it and comparing it against
+    #     the candidate's theoretical precursor envelope is a category error, and it is why
+    #     `evidence_availability` marks isotope not_available for MS2.
     observed: dict[str, float] | None = None
     m0_note = ""
-    precursor_for_isotope = args.get("precursorMz")
-    if precursor_for_isotope is None:
-        precursor_for_isotope = loaded.precursor_mz
-    if precursor_for_isotope is not None and loaded.peaks:
-        target = float(precursor_for_isotope)
-        base_intensity = max(intensity for _mz, intensity in loaded.peaks)
-        at_precursor = [i for mz, i in loaded.peaks if abs(mz - target) <= 0.02]
-        if at_precursor and base_intensity > 0:
-            share = max(at_precursor) / base_intensity
-            if share >= 0.01:
-                observed = candidates_module.observed_isotope_from_peaks(
-                    loaded.peaks, target, tolerance_da=0.02
-                )
-                m0_note = (
-                    f"anchored on the precursor ion at m/z {target:.4f}, which is present at "
-                    f"{share * 100:.1f}% of the base peak"
-                )
+    if evidence["isotope"]["status"] == "available" and precursor_for_evidence is not None:
+        # The same predicate that decided availability, so the state cannot claim a reading is
+        # available while none was taken - and the measurement window is the one that predicate
+        # used, rather than a second copy of the same constant.
+        tolerance = spectrum.Spectrum.PEAK_MATCH_TOLERANCE
+        usable, share = loaded.anchor_is_usable(
+            precursor_for_evidence, tolerance_da=tolerance
+        )
+        if usable:
+            observed = candidates_module.observed_isotope_from_peaks(
+                loaded.peaks, precursor_for_evidence, tolerance_da=tolerance
+            )
+            m0_note = (
+                f"anchored on the precursor ion at m/z {precursor_for_evidence:.4f}, which is "
+                f"present at {share * 100:.1f}% of the base peak"
+            )
 
     if observed is not None:
         attached = 0
@@ -265,13 +314,11 @@ def _build_candidates(
             )
     elif merged:
         warnings.append(
-            "no isotope envelope was measured, so no isotope question is asked and the judgement "
-            "rests on the mass error and the spectrum. The precursor m/z was not found in the peak "
-            "list above 1% of the base peak, so nothing in the scan identifies M+0 - the usual case "
-            "for an EI spectrum."
+            f"no isotope envelope was measured: {evidence['isotope']['reason']}. No isotope "
+            "question is asked, so the judgement rests on the other evidence alone."
         )
 
-    return merged, warnings, truncation, adduct
+    return merged, warnings, truncation, adduct, evidence
 
 
 def op_ping(args: dict[str, Any]) -> dict[str, Any]:
@@ -454,14 +501,14 @@ def op_shape(args: dict[str, Any]) -> dict[str, Any]:
     max_peaks = _int_arg(args, "maxPeaks", 20)
     max_total = _int_arg(args, "maxCandidatesTotal", 40)
 
-    found, warnings, truncation, adduct = _build_candidates(
+    found, warnings, truncation, adduct, evidence = _build_candidates(
         args, loaded, precision_ppm=precision_ppm, max_total=max_total
     )
 
     request = shaping.build_request(
         peaks=loaded.peaks,
         candidates=found,
-        spectrum_facts=loaded.facts(),
+        spectrum_facts=loaded.facts(evidence),
         precision_ppm=precision_ppm,
         adduct_hypotheses=[adduct] if args.get("enumerateCandidates") is not False else [],
         max_peaks=max_peaks,
@@ -473,6 +520,7 @@ def op_shape(args: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "sent": False,
+        "evidence": evidence,
         "state": request.state,
         "questions": request.questions,
         "questionCandidates": request.question_candidates,
@@ -500,7 +548,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
     max_total = _int_arg(args, "maxCandidatesTotal", 40)
     per_request = _int_arg(args, "maxCandidatesPerRequest", 10)
 
-    found, warnings, truncation, adduct = _build_candidates(
+    found, warnings, truncation, adduct, evidence = _build_candidates(
         args, loaded, precision_ppm=precision_ppm, max_total=max_total
     )
 
@@ -526,6 +574,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
         "truncation": truncation,
         "assumed_adduct": adduct,
         "adduct_hypotheses_enumerated": [adduct],
+        "evidence_available": {kind: entry["status"] for kind, entry in evidence.items()},
         "numeric_policy": (
             "mass errors, RDBE and theoretical isotope intensities are computed by this "
             "plugin; the model is asked only whether a computed value is acceptable"
@@ -546,7 +595,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
         request = shaping.build_request(
             peaks=loaded.peaks,
             candidates=group,
-            spectrum_facts=loaded.facts(),
+            spectrum_facts=loaded.facts(evidence),
             precision_ppm=precision_ppm,
             adduct_hypotheses=[adduct] if args.get("enumerateCandidates") is not False else [],
             max_peaks=max_peaks,
@@ -586,7 +635,9 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
                         "than of the data"
                     )
 
-        per_slice = _collect_per_slice(slices, responses, loaded, precision_ppm, max_peaks)
+        per_slice = _collect_per_slice(
+            slices, responses, loaded, precision_ppm, max_peaks, evidence
+        )
         verdicts = [verdict for group in per_slice for verdict in group]
         result = judging.GateResult(
             verdicts=judging.order_verdicts(verdicts),
@@ -610,6 +661,10 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
                 "candidates were carried forward even though the spectrum was judged unable "
                 "to support a judgement; treat the verdicts as carrying no identification weight"
             )
+        # This path builds the result itself rather than going through `judging.collect`, so the
+        # baseline has to be attached here too. Leaving it out is exactly how the report came to
+        # claim "no baseline to compare against" for a library-hit run that had one.
+        result.baseline = judging.baseline_delta(found, result)
 
     snapshot["model_reported"] = result.model
     snapshot["delivery"] = result.delivery
@@ -656,15 +711,23 @@ def _collect_per_slice(
     loaded: spectrum.Spectrum,
     precision_ppm: float | None,
     max_peaks: int,
+    evidence: dict[str, dict[str, object]],
 ) -> list[list[judging.CandidateVerdict]]:
-    """Collect each slice's verdicts against the slice's own question mapping."""
+    """Collect each slice's verdicts against the slice's own question mapping.
+
+    The request is rebuilt only to recover the question-id to candidate-id mapping, which has to
+    match the mapping that produced the response. The spectrum facts are still built from the same
+    evidence map so the rebuilt request is byte-identical to the one that was sent - a mapping
+    derived from a *different* request shape would be a silent way for a verdict to be attributed
+    to the wrong candidate.
+    """
 
     groups: list[list[judging.CandidateVerdict]] = []
     for group, response in zip(slices, responses):
         request = shaping.build_request(
             peaks=loaded.peaks,
             candidates=group,
-            spectrum_facts=loaded.facts(),
+            spectrum_facts=loaded.facts(evidence),
             precision_ppm=precision_ppm,
             adduct_hypotheses=[],
             max_peaks=max_peaks,

@@ -103,6 +103,24 @@ def render_report(source: object, *, run_id: str, paths: Mapping[str, str]) -> s
     lines.append(READER_CONTRACT)
     lines.append("")
 
+    # ------------------------------------------------------------------- baseline
+    # Placed before the snapshot on purpose. A judgement that agrees with its input is
+    # indistinguishable, in an output, from not having judged at all; the difference between the
+    # source's own ordering and the gate's conclusion is the entire value of running the gate, so
+    # it is stated first rather than left to be reconstructed by comparing two files.
+    lines.append("## 0. 与候选源的差异 / what the gate changed")
+    lines.append("")
+    baseline = archive.get("baseline")
+    if isinstance(baseline, dict):
+        lines.extend(judging.describe_baseline_delta(baseline, candidate_count=len(verdicts)))
+    else:
+        lines.append(
+            "候选源未提供顺序（枚举候选源不对其输出排名），因此没有 baseline 可比较。"
+            "此处不推断一个 baseline —— 那会是又一个猜测。"
+        )
+    lines.append("")
+    lines.append("")
+
     # ---------------------------------------------------------------- snapshot
     lines.append("## 1. 参数快照 / parameter snapshot")
     lines.append("")
@@ -274,6 +292,11 @@ def render_summary(result: judging.GateResult, *, limit: int = 5) -> str:
         )
     if result.candidate_set_covers is not None and result.candidate_set_covers >= judging.NOUL_YES_THRESHOLD:
         lines.append("candidate set may be incomplete — no verdict here is an identification")
+
+    baseline = result.baseline
+    if isinstance(baseline, dict):
+        lines.append("")
+        lines.extend(judging.describe_baseline_delta(baseline, candidate_count=len(result.verdicts)))
 
     lines.append("")
     header = "| " + " | ".join(TABLE_COLUMNS[:8]) + " |"

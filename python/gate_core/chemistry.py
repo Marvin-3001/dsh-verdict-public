@@ -88,6 +88,10 @@ HILL_SECOND = "H"
 #: This is a list of *hypotheses*, not a decision: which one applies is exactly
 #: what the judgement is asked about, so all of them are offered.
 ADDUCTS: tuple[tuple[str, float, int], ...] = (
+    #: A radical cation: what EI produces. Without this an EI acquisition cannot state its own
+    #: ion, and every candidate's mass error is offset by a proton - 1.007 Da, which at m/z 78 is
+    #: about 12900 ppm, so nothing could ever pass and the reason reported would be wrong.
+    ("[M]+", 0.0, 1),
     ("[M+H]+", PROTON_MASS, 1),
     ("[M+Na]+", 22.98976928 - ELECTRON_MASS, 1),
     ("[M+NH4]+", 18.033823 + PROTON_MASS, 1),

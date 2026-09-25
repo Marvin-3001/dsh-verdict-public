@@ -55,6 +55,176 @@ class Spectrum:
         return len(self.mz)
 
     @property
+    def is_product_ion_spectrum(self) -> bool:
+        """Whether this is an MS2 (or higher) product-ion spectrum.
+
+        The distinction decides which evidence may be computed at all: the isotope envelope of
+        the *precursor* is not a measurable quantity in a product-ion spectrum, because every
+        peak there is a fragment carrying its own elemental composition. Comparing a candidate's
+        theoretical precursor isotope pattern against such a spectrum produces a mismatch on
+        every candidate, which carries no information and yet would drive a verdict.
+        """
+
+        return self.ms_level is not None and self.ms_level >= 2
+
+    #: Half-width of the window that counts as "a peak at this m/z", in daltons.
+    PEAK_MATCH_TOLERANCE = 0.02
+
+    #: A peak must reach this fraction of the base peak to be used as an anchor. Below it the
+    #: value would be mostly noise, and a noisy anchor produces a confident wrong number, which is
+    #: worse than no number.
+    MIN_ANCHOR_SHARE = 0.01
+
+    def _looks_like_product_ions(self, precursor_mz: float) -> bool:
+        """Whether the peak list has the shape of a product-ion scan.
+
+        A product-ion spectrum puts most of its peaks *below* the precursor, because they are
+        fragments of it. MS1 data does not have that shape. The test is deliberately crude and is
+        used only to raise a caveat, never to decide anything: guessing the MS level from peak
+        positions would be the same class of mistake as guessing the molecular ion.
+        """
+
+        if not self.mz:
+            return False
+        below = sum(1 for mz in self.mz if mz < precursor_mz - 1.0)
+        return below / len(self.mz) >= 0.5
+
+    def anchor_share(self, target_mz: float) -> float:
+        """How tall the tallest peak at ``target_mz`` is, as a fraction of the base peak.
+
+        Returns ``0.0`` when nothing is there. This is the **single** predicate behind both the
+        evidence-availability decision and the measurement itself: two independent versions of
+        "is the precursor present" would eventually disagree, and the symptom would be a state
+        that claims isotope is available while no reading was taken, or the reverse.
+        """
+
+        base = max((intensity for _mz, intensity in self.peaks), default=0.0)
+        if base <= 0:
+            return 0.0
+        nearby = [
+            intensity
+            for mz, intensity in self.peaks
+            if abs(mz - target_mz) <= self.PEAK_MATCH_TOLERANCE
+        ]
+        return (max(nearby) / base) if nearby else 0.0
+
+    def anchor_is_usable(
+        self, target_mz: float, *, tolerance_da: float | None = None
+    ) -> tuple[bool, float]:
+        """Whether ``target_mz`` can serve as the M+0 anchor, and the share that decided it."""
+
+        if tolerance_da is not None:
+            base = max((intensity for _mz, intensity in self.peaks), default=0.0)
+            if base <= 0:
+                return False, 0.0
+            nearby = [
+                intensity
+                for mz, intensity in self.peaks
+                if abs(mz - target_mz) <= tolerance_da
+            ]
+            share = (max(nearby) / base) if nearby else 0.0
+        else:
+            share = self.anchor_share(target_mz)
+        return share >= self.MIN_ANCHOR_SHARE, share
+
+    def evidence_availability(
+        self, *, precision_ppm: float | None, precursor_mz: float | None
+    ) -> dict[str, dict[str, object]]:
+        """Which kinds of evidence this spectrum can actually support, and why.
+
+        Every entry is one of ``available`` / ``not_available`` / ``not_computed`` with a reason.
+        The point of naming the unavailable ones explicitly is that ``isotope_observed = 0`` (a
+        measurement that found nothing) and ``isotope not measurable here`` (no measurement) must
+        never look the same to a reader or to the model. Collapsing those two is how a fabricated
+        number gets to decide a verdict.
+        """
+
+        evidence: dict[str, dict[str, object]] = {}
+
+        if precision_ppm is None:
+            evidence["mass"] = {
+                "status": "not_available",
+                "reason": "no mass accuracy is configured, so no mass error can be computed",
+            }
+        elif precursor_mz is None:
+            evidence["mass"] = {
+                "status": "not_available",
+                "reason": (
+                    "no precursor m/z was supplied or recorded, so there is no reference mass to "
+                    "compute an error against"
+                ),
+            }
+        else:
+            evidence["mass"] = {
+                "status": "available",
+                "reason": f"computed against {precursor_mz:.4f} at {precision_ppm:g} ppm",
+            }
+
+        if self.is_product_ion_spectrum:
+            # The decisive case. In an MS2 product-ion spectrum the peak at the precursor m/z is a
+            # fragment, and a neutral-loss product one or two daltons below it lands inside the
+            # M+1 window. Its envelope belongs to that fragment's composition, not the candidate's,
+            # so comparing it against the candidate's theoretical precursor envelope is a category
+            # error - and one that produces a mismatch for every candidate, carrying no information
+            # while still driving a verdict.
+            evidence["isotope"] = {
+                "status": "not_available",
+                "reason": (
+                    f"this is an MS{self.ms_level} product-ion spectrum: every peak is a fragment "
+                    "carrying its own elemental composition, so the candidate's precursor M+1/M+2 "
+                    "envelope is not a measurable quantity here"
+                ),
+            }
+        elif precursor_mz is None:
+            evidence["isotope"] = {
+                "status": "not_available",
+                "reason": (
+                    "no precursor m/z, so nothing in the peak list identifies which peak is M+0; "
+                    "in EI data the molecular ion cannot be identified from the peaks alone"
+                ),
+            }
+        else:
+            usable, share = self.anchor_is_usable(precursor_mz)
+            if usable:
+                evidence["isotope"] = {
+                    "status": "available",
+                    "reason": (
+                        f"anchored on the peak at the precursor m/z {precursor_mz:.4f}, present at "
+                        f"{share * 100:.1f}% of the base peak"
+                    ),
+                }
+                # A peak list with its mass almost entirely below the precursor is the shape of a
+                # product-ion scan. Nothing in the file says so, and the MS level is what decides
+                # whether this reading means anything, so the ambiguity is surfaced rather than
+                # resolved by guessing: treating an MS2 scan as MS1 is what produced a fabricated
+                # isotope mismatch in the first place.
+                if self.ms_level is None and self._looks_like_product_ions(precursor_mz):
+                    evidence["isotope"]["caveat"] = (
+                        "most of this peak list lies below the precursor m/z, which is the shape of a "
+                        "product-ion scan. If this is an MS2 spectrum, pass `msLevel=2`: the "
+                        "precursor isotope envelope is not measurable there, and this reading would "
+                        "be measuring fragments."
+                    )
+            else:
+                evidence["isotope"] = {
+                    "status": "not_available",
+                    "reason": (
+                        f"the precursor m/z {precursor_mz:.4f} is not present in this scan above "
+                        f"{self.MIN_ANCHOR_SHARE * 100:g}% of the base peak (found {share * 100:.2f}%), "
+                        "so nothing in the peak list identifies M+0 - the usual case for EI data"
+                    ),
+                }
+
+        evidence["fragmentation"] = {
+            "status": "not_computed",
+            "reason": (
+                "fragment-to-structure consistency is not computed by this version; the judgement "
+                "does not rest on the fragmentation pattern"
+            ),
+        }
+        return evidence
+
+    @property
     def base_peak_mz(self) -> float | None:
         if not self.intensity:
             return None
@@ -70,12 +240,16 @@ class Spectrum:
             return (0.0, 0.0)
         return (min(self.intensity), max(self.intensity))
 
-    def facts(self) -> dict[str, object]:
+    def facts(self, evidence: dict[str, dict[str, object]] | None = None) -> dict[str, object]:
         """The numeric facts about the spectrum that go into a state.
 
         Only measurements and counts live here. No threshold, no quality verdict and no
         "this looks like" sentence: those are the judgement's business, and putting a
         conclusion in the state would hand the model its own answer.
+
+        ``evidence`` is the availability map from :meth:`evidence_availability`. It is passed in
+        rather than computed here because it depends on the caller's accuracy and precursor, and
+        because the same map has to be recorded in the archive alongside the state it shaped.
         """
 
         low, high = self.intensity_range()
@@ -87,6 +261,8 @@ class Spectrum:
                 1 for value in self.intensity if high > 0 and value >= high * 0.01
             ),
         }
+        if evidence:
+            facts["evidence_available"] = evidence
         if self.retention_time_min is not None:
             facts["retention_time_min"] = round(self.retention_time_min, 4)
         if self.ms_level is not None:

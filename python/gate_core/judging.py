@@ -149,6 +149,9 @@ class GateResult:
     snapshot: dict[str, object] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     unjudged: list[dict[str, str]] = field(default_factory=list)
+    #: How this judgement differs from what the candidate source alone proposed. Computed by
+    #: `baseline_delta`; absent when the source carried no order (an enumeration does not rank).
+    baseline: dict[str, object] | None = None
 
     @property
     def carried_forward(self) -> list[CandidateVerdict]:
@@ -192,6 +195,8 @@ class GateResult:
             value["warnings"] = list(self.warnings)
         if self.unjudged:
             value["unjudged"] = self.unjudged
+        if self.baseline is not None:
+            value["baseline"] = self.baseline
         return value
 
 
@@ -353,6 +358,7 @@ def collect(
             "to support a judgement; treat the verdicts as carrying no identification "
             "weight"
         )
+    result.baseline = baseline_delta(candidates, result)
     return result
 
 
@@ -398,6 +404,132 @@ def _reject_reason(verdict: CandidateVerdict) -> str | None:
     if verdict.isotope_consistent is not None and verdict.isotope_consistent < NOUL_YES_THRESHOLD:
         return REASON_ISOTOPE_PATTERN_MISMATCH
     return REASON_UNSTATED_EVIDENCE
+
+
+def baseline_delta(
+    candidates: Sequence[Candidate], result: "GateResult"
+) -> dict[str, object] | None:
+    """What the gate changed relative to the candidate source's own ordering.
+
+    This exists because a judgement that agrees with its input is indistinguishable, in the
+    output, from having run no judgement at all. The value of the gate is exactly the difference,
+    so the difference is stated rather than left for a reader to reconstruct by comparing two
+    files.
+
+    Returns ``None`` when no candidate carries a source order. An enumeration does not rank its
+    output, so there is no baseline to compare against and inventing one would be worse than
+    saying nothing.
+    """
+
+    ordered = [c for c in candidates if c.source_order is not None]
+    if not ordered:
+        return None
+    ordered.sort(key=lambda c: c.source_order or 0)
+
+    baseline_top = ordered[0]
+    by_id = {verdict.candidate_id: verdict for verdict in result.verdicts}
+
+    baseline_ranked_ids = [c.candidate_id for c in ordered]
+    gate_order = [verdict.candidate_id for verdict in result.verdicts]
+    # The gate's order restricted to candidates the source also ranked, so the comparison is
+    # between two orderings of the same set rather than between sets of different sizes.
+    gate_restricted = [cid for cid in gate_order if cid in set(baseline_ranked_ids)]
+
+    baseline_top_verdict = by_id.get(baseline_top.candidate_id)
+    overridden = bool(
+        baseline_top_verdict is not None
+        and baseline_top_verdict.status == STATUS_JUDGED
+        and baseline_top_verdict.verdict not in shaping.CARRIED_FORWARD
+    )
+    reordered = gate_restricted != baseline_ranked_ids
+
+    delta: dict[str, object] = {
+        "baseline_source": ordered[0].source,
+        "baseline_top": {
+            "candidate_id": baseline_top.candidate_id,
+            "label": baseline_top.label,
+            "library_rank": baseline_top.library_rank,
+            "library_match": baseline_top.library_match,
+            "library_probability": baseline_top.library_probability,
+        },
+        "gate_top": None,
+        "overridden_baseline_top": overridden,
+        "gate_changed_order": reordered,
+        "baseline_top_verdict": (
+            None
+            if baseline_top_verdict is None
+            else {
+                "status": baseline_top_verdict.status,
+                "verdict": baseline_top_verdict.verdict,
+                "reject_reason": baseline_top_verdict.reject_reason,
+                "confidence": _round(baseline_top_verdict.confidence, 4),
+            }
+        ),
+    }
+
+    carried = result.carried_forward
+    if carried:
+        delta["gate_top"] = {
+            "candidate_id": carried[0].candidate_id,
+            "label": carried[0].label,
+            "mass_error_ppm": _round(carried[0].mass_error_ppm, 2),
+        }
+    elif result.judged:
+        delta["gate_top"] = None
+    else:
+        delta["gate_top"] = "unjudged"
+    return delta
+
+
+def describe_baseline_delta(delta: dict[str, object] | None, *, candidate_count: int) -> list[str]:
+    """Render the comparison as statements a reader can quote.
+
+    Facts only: who the source put first, what the gate did with it, and whether the order moved.
+    No explanation of motive - the report cannot know why the gate disagreed, and guessing would
+    be the same error as guessing a molecular ion.
+    """
+
+    if delta is None:
+        return []
+
+    lines: list[str] = []
+    top = delta.get("baseline_top") or {}
+    verdict = delta.get("baseline_top_verdict") or {}
+    lines.append(
+        f"候选源的第一名：`{top.get('label')}`"
+        + (
+            f"（rank {top.get('library_rank')}, match {top.get('library_match')}）"
+            if top.get("library_rank") is not None
+            else ""
+        )
+    )
+    if top.get("library_probability") is not None:
+        lines.append(f"库自报的匹配度：`Prob {top.get('library_probability')}`")
+
+    if verdict.get("status") == STATUS_UNJUDGED:
+        lines.append("门控对该候选：**未判定**（判定未运行）")
+    elif verdict:
+        lines.append(
+            f"门控对该候选：`{verdict.get('verdict')}`"
+            + (f"，理由 `{verdict.get('reject_reason')}`" if verdict.get("reject_reason") else "")
+            + (f"，confidence `{verdict.get('confidence')}`" if verdict.get("confidence") is not None else "")
+        )
+
+    if delta.get("overridden_baseline_top"):
+        lines.append(
+            "**差异：门控推翻了候选源的第一名。** 这是不使用门控时不会出现的结论。"
+        )
+    elif delta.get("gate_changed_order"):
+        lines.append("**差异：门控改变了候选源的顺序。**")
+    else:
+        lines.append("差异：门控未改变候选源的顺序，判定与其一致。")
+
+    if candidate_count == 1:
+        lines.append(
+            "候选源只给出 1 个候选。门控拒绝它不等于「没有化合物」，而是「该候选不被现有证据支持」；"
+            "两者在输出上必须区分。"
+        )
+    return lines
 
 
 def order_verdicts(verdicts: Sequence[CandidateVerdict]) -> list[CandidateVerdict]:
@@ -447,6 +579,8 @@ def write_archive(result: GateResult, path: pathlib.Path) -> pathlib.Path:
     payload["delivery"] = result.delivery
     payload["warnings"] = list(result.warnings)
     payload["unjudged"] = list(result.unjudged)
+    if result.baseline is not None:
+        payload["baseline"] = result.baseline
 
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
