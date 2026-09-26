@@ -57,6 +57,45 @@ def _paths(root: pathlib.Path, run_id: str) -> dict[str, pathlib.Path]:
     }
 
 
+def slice_run_id(run_id: str, index: int) -> str:
+    """The run id of one request slice. State and questions are written per slice."""
+
+    return f"{run_id}-p{index}"
+
+
+def artifact_paths(
+    root: pathlib.Path, run_id: str, *, slice_count: int, raw: bool
+) -> dict[str, str]:
+    """The files a run actually wrote, keyed by what they are.
+
+    ``state`` and ``questions`` are written **per slice**, so their keys carry the slice
+    number rather than a bare name: a path printed in the report and followed by a reader has
+    to land on a file that exists. Reporting ``<run>.state.json`` for a run that wrote
+    ``<run>-p1.state.json`` sent the reader to a name nothing had ever created.
+
+    ``raw`` is listed only when responses were archived. A run in which every request failed
+    still produces a result — an ``unjudged`` one — and naming a response file that was never
+    written would repeat the same mistake.
+
+    Every name comes from :func:`_paths`, which is the one place that knows what a run's file
+    names are, so this list and the files actually written cannot drift apart.
+    """
+
+    single = _paths(root, run_id)
+    written = {
+        "result": str(single["result"]),
+        "report": str(single["report"]),
+        "snapshot": str(single["snapshot"]),
+    }
+    if raw:
+        written["raw"] = str(single["raw"])
+    for index in range(1, slice_count + 1):
+        sliced = _paths(root, slice_run_id(run_id, index))
+        written[f"state_p{index}"] = str(sliced["state"])
+        written[f"questions_p{index}"] = str(sliced["questions"])
+    return written
+
+
 def _write_json(path: pathlib.Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -603,7 +642,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
             notes=loaded.warnings,
         )
         if root is not None:
-            paths = _paths(root, f"{run_id}-p{index}")
+            paths = _paths(root, slice_run_id(run_id, index))
             _write_json(paths["state"], request.state)
             _write_json(paths["questions"], request.questions)
         try:
@@ -672,8 +711,12 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
     written: dict[str, str] = {}
     if root is not None:
         paths = _paths(root, run_id)
-        _write_json(paths["result"], json.loads(json.dumps(result.as_dict(), ensure_ascii=False)))
-        if responses:
+        # Through the archive writer, not through `as_dict()` directly: one serialiser means the
+        # file the report is rendered from and the file `gate_read` later re-reads are the same
+        # shape, including `reject_reason_distribution`.
+        judging.write_archive(result, paths["result"])
+        wrote_raw = bool(responses)
+        if wrote_raw:
             _write_json(
                 paths["raw"],
                 {
@@ -683,15 +726,15 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
                     "raw": [response.raw for response in responses],
                 },
             )
+        written = artifact_paths(root, run_id, slice_count=len(slices), raw=wrote_raw)
         markdown = report.render_report(
             judging.read_archive(paths["result"]),
             run_id=run_id,
-            paths={name: str(path) for name, path in paths.items()},
+            paths=written,
         )
         paths["report"].parent.mkdir(parents=True, exist_ok=True)
         paths["report"].write_text(markdown, encoding="utf-8")
         _write_json(paths["snapshot"], snapshot)
-        written = {name: str(path) for name, path in paths.items()}
 
     return {
         "ok": True,

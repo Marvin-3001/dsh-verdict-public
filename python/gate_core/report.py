@@ -197,6 +197,12 @@ def render_report(source: object, *, run_id: str, paths: Mapping[str, str]) -> s
 
     # ------------------------------------------------------- reason histogram
     distribution = archive.get("reject_reason_distribution")
+    if not isinstance(distribution, dict) or not distribution:
+        # An archive written before this field was stored still carries every reason in its
+        # verdicts, so it is derived rather than defaulted to "no rejections". Reporting a run
+        # in which every candidate was rejected as having none is the one reading of §4 that is
+        # certainly wrong, and it is what an empty field used to mean.
+        distribution = judging.reject_reason_distribution(verdicts)
     lines.append("## 4. 拒绝理由分布 / reject reasons")
     lines.append("")
     if isinstance(distribution, dict) and distribution:

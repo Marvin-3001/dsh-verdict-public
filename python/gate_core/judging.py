@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Sequence
 
@@ -175,6 +176,10 @@ class GateResult:
     def as_dict(self) -> dict[str, object]:
         value: dict[str, object] = {
             "verdicts": [verdict.as_dict() for verdict in self.verdicts],
+            # The report draws its reject-reason histogram from this field. It is produced by
+            # this one serialiser because a second writer that omitted it made the report print
+            # "no rejections" for a run in which every candidate had been rejected.
+            "reject_reason_distribution": reject_reason_distribution(self.verdicts),
             "snapshot": self.snapshot,
         }
         if self.data_quality is not None:
@@ -549,40 +554,41 @@ def order_verdicts(verdicts: Sequence[CandidateVerdict]) -> list[CandidateVerdic
     return sorted(verdicts, key=key)
 
 
-def reject_reason_distribution(verdicts: Sequence[CandidateVerdict]) -> dict[str, int]:
-    """Count reject reasons, for the report and for the causal-attribution check."""
+def reject_reason_distribution(verdicts: Sequence[object]) -> dict[str, int]:
+    """Count reject reasons, for the report and for the causal-attribution check.
+
+    Accepts verdict objects and the archived mappings of them alike, so the report can derive
+    the histogram from an archive written before the field was stored. One counting rule with
+    two inputs, rather than a second implementation in the report that could disagree with
+    this one about what a rejection reason is.
+    """
 
     counts: dict[str, int] = {}
     for verdict in verdicts:
-        if verdict.reject_reason is None:
+        reason = getattr(verdict, "reject_reason", None)
+        if reason is None and isinstance(verdict, Mapping):
+            reason = verdict.get("reject_reason")
+        if reason is None:
             continue
-        counts[verdict.reject_reason] = counts.get(verdict.reject_reason, 0) + 1
+        counts[str(reason)] = counts.get(str(reason), 0) + 1
     return counts
 
 
 def write_archive(result: GateResult, path: pathlib.Path) -> pathlib.Path:
-    """Write the structured result. The report is rendered from this file, not re-derived."""
+    """Write the structured result. The report is rendered from this file, not re-derived.
+
+    Serialisation goes through :meth:`GateResult.as_dict`, so the archive, the mapping the
+    report is rendered from and the value the tool layer returns are one object written
+    once. A second serialiser here is how the archive came to be missing
+    ``reject_reason_distribution``: the report read the field, the writer of the run's own
+    result file did not produce it, and a run whose every candidate was rejected was
+    reported as having no rejections at all.
+    """
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "verdicts": [verdict.as_dict() for verdict in result.verdicts],
-        "reject_reason_distribution": reject_reason_distribution(result.verdicts),
-        "snapshot": result.snapshot,
-    }
-    if result.data_quality is not None:
-        payload["data_quality"] = result.data_quality
-        payload["data_quality_confidence"] = _round(result.data_quality_confidence, 4)
-        payload["data_quality_probabilities"] = result.data_quality_probabilities
-    if result.candidate_set_covers is not None:
-        payload["candidate_set_covers"] = round(result.candidate_set_covers, 4)
-    payload["model"] = result.model
-    payload["delivery"] = result.delivery
-    payload["warnings"] = list(result.warnings)
-    payload["unjudged"] = list(result.unjudged)
-    if result.baseline is not None:
-        payload["baseline"] = result.baseline
-
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    path.write_text(
+        json.dumps(result.as_dict(), ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     return path
 
 

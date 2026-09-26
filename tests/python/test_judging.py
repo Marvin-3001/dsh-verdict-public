@@ -331,6 +331,64 @@ class CompletenessAndQuality(unittest.TestCase):
 
 
 class ArchiveAndReport(unittest.TestCase):
+    def test_the_archive_carries_the_reject_reason_distribution(self) -> None:
+        """The report's §4 histogram is read from this field, so every writer must produce it.
+
+        It went missing on a run's own result file once: the report then printed "no
+        rejections" for a run in which every candidate had been rejected. A missing
+        histogram raises nothing — the run is `ok` and the report renders — so the field is
+        pinned here on both the archive and the mapping the tool layer hands back.
+        """
+
+        found = make_candidates()
+        response = make_response(found)
+        request = shaping.build_request(
+            peaks=[(180.93, 40.0), (107.99, 100.0)],
+            candidates=found,
+            spectrum_facts={"peak_count": 2},
+            precision_ppm=3.0,
+        )
+        for candidate in found:
+            response.answers[f"{shaping.REJECT_PREFIX}{candidate.candidate_id}"].noul = 0.95
+        result = judging.collect(response, found, request.question_candidates)
+
+        expected = judging.reject_reason_distribution(result.verdicts)
+        self.assertTrue(expected, "this fixture is meant to reject every candidate")
+        self.assertEqual(result.as_dict()["reject_reason_distribution"], expected)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "result.json"
+            judging.write_archive(result, path)
+            archive = judging.read_archive(path)
+        self.assertEqual(archive["reject_reason_distribution"], expected)
+
+        markdown = report.render_report(archive, run_id="gtest", paths={})
+        self.assertNotIn("（本run没有拒绝项）", markdown)
+        for reason in expected:
+            self.assertIn(reason, markdown)
+
+    def test_an_archive_written_before_the_field_still_reports_its_rejections(self) -> None:
+        """`gate_read` must not turn an old archive's rejections into "no rejections"."""
+
+        found = make_candidates()
+        response = make_response(found)
+        request = shaping.build_request(
+            peaks=[(180.93, 40.0), (107.99, 100.0)],
+            candidates=found,
+            spectrum_facts={"peak_count": 2},
+            precision_ppm=3.0,
+        )
+        for candidate in found:
+            response.answers[f"{shaping.REJECT_PREFIX}{candidate.candidate_id}"].noul = 0.95
+        result = judging.collect(response, found, request.question_candidates)
+
+        archive = result.as_dict()
+        del archive["reject_reason_distribution"]
+        markdown = report.render_report(archive, run_id="gtest", paths={})
+        self.assertNotIn("（本run没有拒绝项）", markdown)
+        for reason in judging.reject_reason_distribution(result.verdicts):
+            self.assertIn(reason, markdown)
+
     def test_archive_round_trip(self) -> None:
         found = make_candidates()
         response = make_response(found)

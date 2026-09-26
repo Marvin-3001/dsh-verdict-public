@@ -206,14 +206,16 @@ gate_read     resultPath=<...>/output/gate/results/<run>.result.json
 
 | 产物 | 路径 | 作用 |
 |---|---|---|
-| state 原文 | `gate/states/<run>.state.json` | 解释与复现判定结果的唯一依据 |
-| 实际发出的 questions | `gate/questions/<run>.questions.json` | 同上 |
+| state 原文 | `gate/states/<run>-p1.state.json` | 解释与复现判定结果的唯一依据 |
+| 实际发出的 questions | `gate/questions/<run>-p1.questions.json` | 同上 |
 | 结构化判定结果 | `gate/results/<run>.result.json` | 报告的渲染来源 |
 | 原始响应（含模型版本） | `gate/raw/<run>.response.json` | 确认 `confidence` 出自哪个模型版本 |
 | 报告 | `gate/reports/<run>.report.md` | 人 / agent 可读 |
 | 参数快照 | `gate/logs/<run>.snapshot.json` | 精度、上限、加合物、候选来源、分片数、截断数 |
 
-多分片时另存 `<run>-p1.state.json` 等，逐片留证。
+清单一律**逐片**列出：state 与 questions 是按请求分片写的，单次请求的 run 也带 `-p1`，
+多分片时另有 `-p2`、`-p3`。报告 §7 与工具返回的 `paths` 用的就是这些文件名，
+逐片留证、照着取文件都能对上。
 
 报告顶部有一段固定位置的行为约束声明，其内容是对读者（通常是 agent）的约束：
 
@@ -253,10 +255,10 @@ gate_read     resultPath=<...>/output/gate/results/<run>.result.json
 ## 开发与测试
 
 ```powershell
-# Python：判定层、整形层、数字层、候选来源、失败契约（194 项）
+# Python：判定层、整形层、数字层、候选来源、失败契约（225 项）
 & .\.venv\Scripts\python.exe -m unittest discover -s tests/python -p "test_*.py" -t .
 
-# Node：插件层，使用注入的 spawn 与桩 bridge，不启动 Python、不触网（20 项）
+# Node：插件层，使用注入的 spawn 与桩 bridge，不启动 Python、不触网（22 项）
 node tests/node/plugin.test.mjs
 ```
 

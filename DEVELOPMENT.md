@@ -214,11 +214,20 @@ HTTP 路径需要完整端点。把完整端点传给 SDK 会得到 `…/v1/syst
 | `test_spectrum.py` | 按内容识别、峰表路径、各类不支持的输入被声明式拒绝并说明其类型 |
 | `test_shaping.py` | 峰归一化与截断、state 中无结论性措辞、question id 规则、`insufficient_data` 必须存在、预算守卫、候选问题为二值 |
 | `test_jev.py` | 缺少 key、429/5xx/超时/网络/坏 JSON 的分类、重试预算有限、schema 违规不重试、key 不回显、两条路径的 URL 契约 |
-| `test_judging.py` | 六种失败均产生 `unjudged` 且不出现 verdict、按 ppm 而非 confidence 排序、reject_reason 分布、平坦分布标记、档案往返、读者约束段存在 |
+| `test_judging.py` | 六种失败均产生 `unjudged` 且不出现 verdict、按 ppm 而非 confidence 排序、reject_reason 分布（含缺该字段的旧档案仍能渲染）、平坦分布标记、档案往返、读者约束段存在 |
+| `test_ops.py` | 一次 run 的落盘契约：返回的每个路径都必须是真实写出的文件、§7 列的就是返回的路径、§4 数得出自己记录的拒绝、没有响应时不列 `raw` |
 | `tests/node/plugin.test.mjs` | 四个工具注册、装配期失败、参数透传与默认值、`gate_prepare` 不触发判定、`unjudged` 不被渲染为通过、有界渲染 |
 | `python/gate_bridge/acceptance.py` | **需要 key**：注入控制、精度扰动曲线、单变量归因、重复性 |
 
-当前状态：Python 194 项、Node 20 项全绿；验收 19 项通过。
+当前状态：Python 225 项、Node 22 项；验收 19 项通过。装有 `typesafe-sdk` 的解释器上
+`test_jev.py` 有 5 项失败，与本插件的判定逻辑无关，原因见下。
+
+**这 5 项失败值得单独记一笔。** `jev.judge` 在 `sdk_available()` 为真时走 SDK 路径，而测试是靠
+注入 `opener` / `sleep` 来驱动 HTTP 路径的——装上 SDK 之后注入被绕过，测试拿假 key `"k"`
+真去请求了 `api.typesafe.ai`，收到 401，于是报 `NO_API_KEY` 而不是 `NETWORK` / `TIMEOUT`。
+也就是说：**这套测试在装了 SDK 的机器上不是离线的**，而 README 建议的 `prepare-venv.ps1`
+恰恰会装 SDK。两条修法都在判定层之外，尚未处理：让 `judge` 在注入了 `opener` 时走 HTTP，
+或让这些测试显式把 `sdk_available` 打成 `False`。
 
 `acceptance.py` 是唯一需要 API key 的部分，不属于单元测试：它产生费用且依赖模型版本。它有两个
 入口，Python 入口为首选；`tests/acceptance.mjs` 只是转发器，且在受限沙箱中 Node 无法以管道方式
@@ -257,5 +266,7 @@ HTTP 路径需要完整端点。把完整端点传给 SDK 会得到 `…/v1/syst
 - [ ] 截断仍被计数并写入快照与报告；
 - [ ] 质量误差仍只按一个指定加合物计算，`assumed_adduct` 仍写入 state 与快照；
 - [ ] 没有启发式在参与判定（§5、§7）；
+- [ ] 报告要读的每个字段仍由**同一个**序列化器产生（`GateResult.as_dict`），且写入档案的就是它；
+- [ ] 报告与工具返回的每个产物路径都指向真实写出的文件（state / questions 带分片号，无响应时不列 `raw`）；
 - [ ] 修改问题措辞后已通过验收的重复性检查；
 - [ ] 没有把某一批数据的性质写入默认值。
