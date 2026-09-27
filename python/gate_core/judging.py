@@ -236,7 +236,7 @@ def unjudged_result(
             rdbe=candidate.rdbe,
             status=STATUS_UNJUDGED,
             reject_reason=REASON_UNJUDGED,
-            notes=list(candidate.notes),
+            notes=list(candidate.notes) + list(candidate.reader_notes),
             error={"code": str(code), "message": str(message)},
         )
         for candidate in candidates
@@ -317,7 +317,10 @@ def collect(
             probabilities=probabilities,
             mass_error_acceptable=mass_answer.noul if mass_answer else None,
             isotope_consistent=isotope_answer.noul if isotope_answer else None,
-            notes=list(candidate.notes),
+            # Both channels: `notes` was shown to the model, `reader_notes` was not. The verdict
+            # is the archive's record and the report's source, so it carries both — and it is not
+            # an input to anything, which is what keeps the distinction meaningful.
+            notes=list(candidate.notes) + list(candidate.reader_notes),
         )
         # A split answer — no option reaching the majority mark — is a coin-flip. It is derived as
         # not-rejected, because "not rejected" is what the answer literally says, and it is flagged

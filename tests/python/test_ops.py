@@ -1,16 +1,18 @@
-"""Tests for a run's on-disk contract: the paths it reports and the archive it writes.
+"""Tests for a run's on-disk contract and its slice bookkeeping.
 
-Both properties here were in code no test touched, and neither could fail loudly. The report
-listed a ``state``/``questions`` file that nothing had ever created, and its reject-reason
-histogram read a field the run's own archive writer never produced. A wrong path and a
-missing histogram both leave a run that is ``ok`` and a report that renders; only a reader
-who follows the path, or reads §4, finds out.
+These properties were in code no test touched, and none of them could fail loudly. The report
+listed a ``state``/``questions`` file that nothing had ever created; its reject-reason histogram
+read a field the run's own archive writer never produced; and a truncated render cut off the very
+paths it told the reader to follow. A wrong path, a missing histogram and a missing pointer all
+leave a run that is ``ok`` and a report that renders; only a reader who follows the path, reads
+§4, or needs the archive finds out.
 
-The judgement itself is stubbed — this file is about the files, not about the model.
+The judgement itself is stubbed — this file is about the files and the bookkeeping, not the model.
 """
 
 from __future__ import annotations
 
+import json
 import pathlib
 import tempfile
 import types
@@ -18,19 +20,31 @@ import unittest
 from unittest import mock
 
 from gate_bridge import ops
+from gate_core import candidates as candidates_module
+from gate_core import shaping
+from gate_core.errors import GateError
 from gate_core.jev import JevAnswer, JevResponse
-
-HIT_TABLE = (
-    "rank,match,reverse_match,probability,name,cas,formula,mw,library,library_id,"
-    "retention_index\n"
-    "1,900,900,90.0,Testane,1234-56-7,C6H6,78,mainlib,1,1000\n"
-)
 
 PEAKS = "mz,intensity\n79.0548,100.0\n51.0,20.0\n39.0,5.0\n"
 
+#: Long names on purpose: a real hit table carries library names of this shape, and the render
+#: cap under test is measured in characters.
+HIT_ROW = (
+    "{rank},900,900,90.0,Chlorinated testane number {rank}  [M+H]+  HCD  35%  P=79,"
+    "1234-56-7,C6H{rank}Cl2,78,mainlib,{rank},1000\n"
+)
 
-def answering_judge(state: object, questions: dict, config: object) -> JevResponse:
-    """Answer whatever the run actually asked, so this fixture cannot drift from it."""
+
+def hits_table(count: int) -> str:
+    header = (
+        "rank,match,reverse_match,probability,name,cas,formula,mw,library,library_id,"
+        "retention_index\n"
+    )
+    return header + "".join(HIT_ROW.format(rank=rank) for rank in range(1, count + 1))
+
+
+def answers_for(questions: dict) -> dict[str, JevAnswer]:
+    """Answer whatever was asked, so a fixture cannot drift from the request shape."""
 
     answers: dict[str, JevAnswer] = {}
     for question_id, question in questions.items():
@@ -50,9 +64,13 @@ def answering_judge(state: object, questions: dict, config: object) -> JevRespon
             # able to count.
             noul=0.9 if question_id.startswith("should_reject__") else 0.05,
         )
+    return answers
+
+
+def answering_judge(state: object, questions: dict, config: object) -> JevResponse:
     return JevResponse(
         model="jev-test",
-        answers=answers,
+        answers=answers_for(questions),
         usage={"input_tokens": 1},
         delivery="http",
         raw={"model": "jev-test"},
@@ -60,15 +78,22 @@ def answering_judge(state: object, questions: dict, config: object) -> JevRespon
 
 
 class RunArtifacts(unittest.TestCase):
-    def run_gate(self, directory: pathlib.Path) -> dict:
+    def run_gate(
+        self,
+        directory: pathlib.Path,
+        *,
+        candidates: int = 1,
+        per_request: int = 10,
+        judge: object = answering_judge,
+    ) -> dict:
         spectrum_path = directory / "peaks.csv"
         spectrum_path.write_text(PEAKS, encoding="utf-8")
         hits_path = directory / "hits.csv"
-        hits_path.write_text(HIT_TABLE, encoding="utf-8")
+        hits_path.write_text(hits_table(candidates), encoding="utf-8")
 
         config = types.SimpleNamespace(model="jev-test")
         with mock.patch.object(ops.jev, "load_config", return_value=config), mock.patch.object(
-            ops.jev, "judge", side_effect=answering_judge
+            ops.jev, "judge", side_effect=judge
         ):
             return ops.op_run_gate(
                 {
@@ -78,6 +103,7 @@ class RunArtifacts(unittest.TestCase):
                     "adduct": "[M+H]+",
                     "precisionPpm": 3.0,
                     "outputDir": str(directory),
+                    "maxCandidatesPerRequest": per_request,
                 }
             )
 
@@ -101,6 +127,25 @@ class RunArtifacts(unittest.TestCase):
             for name, value in result["paths"].items():
                 self.assertIn(value, markdown, f"§7 does not list {name}")
 
+    def test_the_artifact_paths_survive_the_render_cap(self) -> None:
+        """`paths` must be ordered early enough to survive `MAX_RENDER_CHARS` (7000).
+
+        The tool layer truncates the payload's *tail* and then tells the reader to follow the
+        paths inside it. At the default pack size of ten candidates this payload is well over the
+        cap; with `paths` ordered after `result` it sat at character 10163 and was cut off, so the
+        notice pointed at a field that was no longer there.
+        """
+
+        with tempfile.TemporaryDirectory() as raw_directory:
+            result = self.run_gate(pathlib.Path(raw_directory), candidates=10)
+            payload = json.dumps(result, ensure_ascii=False, indent=2)
+            self.assertGreater(len(payload), 7000, "this fixture must exceed the render cap")
+            self.assertLess(
+                payload.index('"paths"'),
+                7000,
+                "the truncation would cut off the paths the notice points at",
+            )
+
     def test_the_report_counts_the_rejections_it_recorded(self) -> None:
         with tempfile.TemporaryDirectory() as raw_directory:
             result = self.run_gate(pathlib.Path(raw_directory))
@@ -110,6 +155,134 @@ class RunArtifacts(unittest.TestCase):
             self.assertNotIn("（本run没有拒绝项）", markdown)
             for reason in distribution:
                 self.assertIn(reason, markdown)
+
+    def test_one_failed_request_is_reported_as_unjudged_and_counted(self) -> None:
+        """A failure to judge is a result, not an exception — and every failure is recorded."""
+
+        def failing_judge(state: object, questions: dict, config: object) -> JevResponse:
+            raise GateError("TIMEOUT", "the API did not answer")
+
+        with tempfile.TemporaryDirectory() as raw_directory:
+            result = self.run_gate(
+                pathlib.Path(raw_directory), candidates=5, per_request=2, judge=failing_judge
+            )
+            self.assertTrue(result["ok"], "a run that could not judge is still a completed run")
+            verdicts = result["result"]["verdicts"]
+            self.assertEqual(len(verdicts), 5)
+            for verdict in verdicts:
+                self.assertEqual(verdict["status"], "unjudged")
+                self.assertNotIn("verdict", verdict)
+
+            joined = " | ".join(result["warnings"])
+            self.assertIn("3 of 3 request(s) failed", joined)
+            # Every failure, not just the one whose error was recorded.
+            self.assertIn("request 2 also failed: TIMEOUT", joined)
+            self.assertIn("request 3 also failed: TIMEOUT", joined)
+
+
+class SlicePairing(unittest.TestCase):
+    """A response is bound to the group it answered, never matched to one by position."""
+
+    def test_a_gap_in_the_responses_cannot_shift_verdicts_onto_other_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            directory = pathlib.Path(raw_directory)
+            spectrum_path = directory / "peaks.csv"
+            spectrum_path.write_text(PEAKS, encoding="utf-8")
+            hits_path = directory / "hits.csv"
+            hits_path.write_text(hits_table(5), encoding="utf-8")
+
+            found = candidates_module.load_nist_hits(
+                hits_path, precursor_mz=79.0548, adduct="[M+H]+"
+            )
+            slices = shaping.split_candidates(found, 2)
+            self.assertEqual([len(group) for group in slices], [2, 2, 1])
+
+            loaded = ops._load_spectrum({"source": str(spectrum_path)})
+            evidence = loaded.evidence_availability(precision_ppm=3.0, precursor_mz=79.0548)
+
+            # Slice 1 "failed": it simply has no entry, and the two survivors must still be
+            # attributed to their own candidates.
+            answered = []
+            for group in slices[1:]:
+                request = shaping.build_request(
+                    peaks=loaded.peaks,
+                    candidates=group,
+                    spectrum_facts=loaded.facts(evidence),
+                    precision_ppm=3.0,
+                    adduct_hypotheses=[],
+                    max_peaks=20,
+                )
+                response = JevResponse(
+                    model="jev-test",
+                    answers=answers_for(request.questions),
+                    usage={"input_tokens": 1},
+                    delivery="http",
+                    raw={"model": "jev-test"},
+                )
+                answered.append((group, response))
+
+            per_slice = ops._collect_per_slice(answered, loaded, 3.0, 20, evidence)
+            self.assertEqual(
+                [[verdict.candidate_id for verdict in group] for group in per_slice],
+                [[candidate.candidate_id for candidate in group] for group in slices[1:]],
+            )
+            collected = [verdict.candidate_id for group in per_slice for verdict in group]
+            for candidate in slices[0]:
+                self.assertNotIn(candidate.candidate_id, collected)
+
+
+class ReadArchive(unittest.TestCase):
+    def run_gate(self, directory: pathlib.Path) -> dict:
+        spectrum_path = directory / "peaks.csv"
+        spectrum_path.write_text(PEAKS, encoding="utf-8")
+        hits_path = directory / "hits.csv"
+        hits_path.write_text(hits_table(2), encoding="utf-8")
+        config = types.SimpleNamespace(model="jev-test")
+        with mock.patch.object(ops.jev, "load_config", return_value=config), mock.patch.object(
+            ops.jev, "judge", side_effect=answering_judge
+        ):
+            return ops.op_run_gate(
+                {
+                    "source": str(spectrum_path),
+                    "hitTable": str(hits_path),
+                    "precursorMz": 79.0548,
+                    "adduct": "[M+H]+",
+                    "precisionPpm": 3.0,
+                    "outputDir": str(directory),
+                }
+            )
+
+    def test_a_re_rendered_report_lists_the_archives_own_artifacts(self) -> None:
+        """§7 exists so a reader can follow a path; one fixed row told them five files were missing."""
+
+        with tempfile.TemporaryDirectory() as raw_directory:
+            written = self.run_gate(pathlib.Path(raw_directory))["paths"]
+            # No runId: the run id comes from the archive's own file name, which is what the
+            # sibling files are named after.
+            re_read = ops.op_read_archive({"resultPath": written["result"]})
+            markdown = re_read["report"]
+            for name, value in written.items():
+                self.assertIn(value, markdown, f"§7 does not list {name}")
+            self.assertIn("state_p1", markdown)
+            self.assertIn("questions_p1", markdown)
+
+    def test_the_run_id_comes_from_the_archive_name_not_its_extension(self) -> None:
+        """`.stem` leaves the `.result` on, and then no sibling file matches."""
+
+        self.assertEqual(
+            ops.run_id_from_archive(pathlib.Path("/out/gate/results/g20260925-145447.result.json")),
+            "g20260925-145447",
+        )
+        self.assertEqual(ops.run_id_from_archive(pathlib.Path("/out/odd-name.json")), "odd-name")
+
+    def test_it_does_not_invent_artifacts_for_an_archive_that_sits_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            stray = pathlib.Path(raw_directory) / "copied.result.json"
+            stray.write_text(json.dumps({"verdicts": [], "snapshot": {}}), encoding="utf-8")
+            markdown = ops.op_read_archive({"resultPath": str(stray)})["report"]
+            self.assertIn(str(stray), markdown)
+            # Nothing was found beside it, so nothing else is claimed.
+            self.assertNotIn("state_p1", markdown)
 
 
 class ArtifactPaths(unittest.TestCase):

@@ -128,7 +128,12 @@ def render_report(source: object, *, run_id: str, paths: Mapping[str, str]) -> s
     lines.append("|---|---|")
     lines.append(f"| model（响应回报的版本） | {_cell(archive.get('model'))} |")
     lines.append(f"| delivery（SDK 或 HTTP） | {_cell(archive.get('delivery'))} |")
+    # Keys already printed above are skipped: the snapshot carries `delivery` as well, and a table
+    # that states the same fact twice under two headings reads as two different facts.
+    already_shown = {"delivery"}
     for key in sorted(snapshot):
+        if key in already_shown:
+            continue
         value = snapshot[key]
         if isinstance(value, (list, tuple)):
             value = ", ".join(str(item) for item in value) or "—"
@@ -241,12 +246,18 @@ def render_report(source: object, *, run_id: str, paths: Mapping[str, str]) -> s
     lines.append("")
 
     # ----------------------------------------------------------------- warnings
+    # The heading is emitted whether or not there is anything under it. Section numbers are the
+    # most stable anchor a reader (usually an agent) has for a report that is always meant to have
+    # these seven parts, and a number that depends on the data is not an anchor. §4 and §5 print
+    # "（无）" for the same reason.
+    lines.append("## 6. 警告 / warnings")
+    lines.append("")
     if warnings:
-        lines.append("## 6. 警告 / warnings")
-        lines.append("")
         for warning in warnings:
             lines.append(f"- {warning}")
-        lines.append("")
+    else:
+        lines.append("（无）")
+    lines.append("")
 
     # ------------------------------------------------------------------- paths
     lines.append("## 7. 产物 / artifacts")

@@ -7,6 +7,7 @@ neither source silently drops a candidate it could not enrich.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import tempfile
 import unittest
@@ -276,6 +277,63 @@ class Merging(unittest.TestCase):
         summary = candidates.summarize_sources(merged)
         self.assertEqual(summary[candidates.SOURCE_NIST_HIT], 1)
         self.assertIn(candidates.SOURCE_ENUMERATED, summary)
+
+
+class PlausibilityNotes(unittest.TestCase):
+    """Chemistry remarks are notes, never filters, and never reach the state."""
+
+    def test_a_negative_rdbe_is_annotated(self) -> None:
+        notes = candidates.plausibility_notes(-0.5)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("RDBE is negative", notes[0])
+
+    def test_a_half_integer_rdbe_is_annotated(self) -> None:
+        notes = candidates.plausibility_notes(2.5)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("not a whole number", notes[0])
+
+    def test_a_whole_rdbe_is_left_alone(self) -> None:
+        self.assertEqual(candidates.plausibility_notes(4.0), [])
+        self.assertEqual(candidates.plausibility_notes(None), [])
+
+    def test_an_annotated_composition_is_kept_not_dropped(self) -> None:
+        """The element bounds stay permissive; the reader is told rather than the candidate cut."""
+
+        enumerated = candidates.enumerate_candidates(144.9825, 3.0, adducts=["[M+H]+"])
+        annotated = [c for c in enumerated if c.reader_notes]
+        self.assertTrue(annotated, "this precursor is meant to admit a negative-RDBE composition")
+        for candidate in annotated:
+            self.assertIn(candidate.candidate_id, [c.candidate_id for c in enumerated])
+            self.assertIn("RDBE", " ".join(candidate.reader_notes))
+        # ... and an unremarkable composition carries no remark.
+        self.assertTrue(any(not c.reader_notes for c in enumerated))
+
+    def test_the_annotation_is_for_the_reader_and_not_for_the_model(self) -> None:
+        """`notes` reaches the state; `reader_notes` must not, or it is an argument, not a remark.
+
+        The state is built from `Candidate.as_state`, so this asserts on the serialised form
+        rather than on the field: a new field is only invisible to the model if `as_state`
+        leaves it out.
+        """
+
+        enumerated = candidates.enumerate_candidates(144.9825, 3.0, adducts=["[M+H]+"])
+        annotated = [c for c in enumerated if c.reader_notes]
+        self.assertTrue(annotated)
+        for candidate in annotated:
+            state = candidate.as_state()
+            self.assertNotIn("reader_notes", state)
+            self.assertNotIn("RDBE is", json.dumps(state))
+            # The computed number itself is still there: the model weighs the value, not a
+            # sentence about what the value implies.
+            self.assertIn("rdbe", state)
+
+    def test_a_note_that_the_model_needs_still_reaches_the_state(self) -> None:
+        """The two channels are not interchangeable: a note about the candidate's own data stays."""
+
+        path = write_hits(["1,800,850,55.50,No formula here,888-88-0,,181,mainlib,1,0"])
+        found = candidates.load_nist_hits(path)
+        self.assertTrue(found[0].notes)
+        self.assertIn("notes", found[0].as_state())
 
 
 class ObservedIsotope(unittest.TestCase):

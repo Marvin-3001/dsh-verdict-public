@@ -95,7 +95,16 @@ class Candidate:
     #: cannot tell whether the gate changed anything, which is the only question that decides
     #: whether running the gate was worth it.
     source_order: int | None = None
+    #: Remarks that travel with the candidate **to the model** — `as_state` serialises this
+    #: field, so anything written here becomes an input the judgement can rest on. Use it only
+    #: for facts about the candidate's own data ("formula not usable"), never for an opinion
+    #: about whether the candidate is plausible.
     notes: list[str] = field(default_factory=list)
+    #: Remarks for whoever reads the report, which `as_state` deliberately does **not** carry.
+    #: This is where a chemistry observation belongs: the element bounds are permissive on
+    #: purpose, so a composition no neutral molecule can have does reach the set, and the reader
+    #: should see that without the model being handed an argument it was not asked to weigh.
+    reader_notes: list[str] = field(default_factory=list)
 
     def as_state(self) -> dict[str, object]:
         """The candidate as it appears in the ``state``.
@@ -145,6 +154,8 @@ class Candidate:
             value["library_retention_index"] = round(self.library_retention_index, 1)
         if self.notes:
             value["notes"] = list(self.notes)
+        # `reader_notes` is intentionally absent: it is written for the report's reader, and the
+        # state is the one place where a remark would become an input to the judgement.
         return value
 
 
@@ -296,6 +307,33 @@ def load_nist_hits(
     return _assign_ids(candidates)
 
 
+def plausibility_notes(rdbe: float | None) -> list[str]:
+    """Chemistry remarks about an enumerated composition, for the report's reader.
+
+    These are **notes, not filters**. The element bounds are deliberately permissive because a
+    bound that is too tight removes the true formula silently (DEVELOPMENT §7), so compositions
+    that no neutral molecule can have do reach the candidate set. Dropping them would repeat that
+    mistake with different bounds; annotating them lets a reader see what the enumeration did not
+    decide for them.
+
+    They are returned for :attr:`Candidate.reader_notes`, which ``as_state`` does not serialise:
+    the remark cannot become an input the model reasons about, only something a reader of the
+    report sees. `notes`, by contrast, does reach the state and is for facts about the
+    candidate's own data.
+    """
+
+    if rdbe is None:
+        return []
+    if rdbe < 0:
+        return ["RDBE is negative: no neutral closed-shell structure has this composition"]
+    if abs(rdbe - round(rdbe)) > 1e-9:
+        return [
+            "RDBE is not a whole number: this composition fits a radical ion rather than a "
+            "closed-shell neutral"
+        ]
+    return []
+
+
 def enumerate_candidates(
     precursor_mz: float,
     precision_ppm: float | None,
@@ -376,6 +414,9 @@ def enumerate_candidates(
                 if item.mass_error_ppm_by_adduct
                 else None
             ),
+            # Reader-facing only: `as_state` does not serialise `reader_notes`, so a chemistry
+            # remark cannot become an argument the judgement rests on.
+            reader_notes=plausibility_notes(item.rdbe),
         )
         if include_isotope_theory:
             candidate.isotope_theory = item.isotope.as_dict()

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import time
 from typing import Any, Callable, Sequence
 
@@ -419,7 +420,7 @@ def _probe_endpoint(base_url: str, timeout_s: float = 10.0) -> tuple[bool, str]:
 
 
 def op_check(args: dict[str, Any]) -> dict[str, Any]:
-    """Environment check. Never repairs anything, never contacts the API."""
+    """Environment check. Never repairs anything: it reports, and the caller decides."""
 
     from gate_core import __version__
 
@@ -525,9 +526,11 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
         "environment": environment,
         "checks": checks,
         "note": (
-            "This check reports the environment; it never changes it. The API was not "
-            "contacted, so reachability is not covered here — the first gate_judge call is "
-            "what establishes it."
+            "This check reports the environment; it never changes it. Reachability IS probed, "
+            "with one unauthenticated request to the API host — no credentials are sent, which "
+            "is the only reason it can be reported here at all. Pass probeEndpoint=false for a "
+            "check that touches no network. A reachable host does not prove the credentials "
+            "work: the first gate_judge call is what establishes that."
         ),
     }
 
@@ -559,22 +562,25 @@ def op_shape(args: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "sent": False,
-        "evidence": evidence,
-        "state": request.state,
-        "questions": request.questions,
-        "questionCandidates": request.question_candidates,
+        # Everything small comes first and the two bulk blocks come last. The tool layer renders
+        # this through a 7k-character cap that cuts the *tail*, so a field ordered after a
+        # thousands-of-peaks `state` is a field the reader never sees.
+        "candidateCount": len(found),
+        "sources": candidates_module.summarize_sources(found),
         "budget": {
             **budget,
             "state_plus_longest_question": budget["state_tokens"] + budget["longest_question_tokens"],
             "budget_tokens": shaping.STATE_BUDGET_TOKENS,
         },
-        "candidateCount": len(found),
-        "sources": candidates_module.summarize_sources(found),
+        "evidence": evidence,
+        "questionCandidates": request.question_candidates,
         "warnings": warnings + list(request.warnings),
         "note": (
             "This is the exact request body that gate_judge would send, minus the API call. "
             "Reviewing it costs nothing and needs no key."
         ),
+        "state": request.state,
+        "questions": request.questions,
     }
 
 
@@ -629,7 +635,8 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
         )
 
     responses: list[jev.JevResponse] = []
-    failures: list[GateError] = []
+    answered: list[tuple[Sequence[candidates_module.Candidate], jev.JevResponse]] = []
+    failures: list[tuple[int, GateError]] = []
     for index, group in enumerate(slices, start=1):
         request = shaping.build_request(
             peaks=loaded.peaks,
@@ -646,37 +653,48 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
             _write_json(paths["state"], request.state)
             _write_json(paths["questions"], request.questions)
         try:
-            responses.append(jev.judge(request.state, request.questions, config))
+            response = jev.judge(request.state, request.questions, config)
         except GateError as error:
-            failures.append(error)
+            failures.append((index, error))
+        else:
+            # Paired with its own group here, where both are known, never by position later: a
+            # failed request leaves a hole in the sequence, and zipping the responses back onto
+            # the slices would hand one slice's answers to another slice's candidates - a verdict
+            # attributed to the wrong composition, which nothing downstream could detect.
+            responses.append(response)
+            answered.append((group, response))
         snapshot[f"request_{index}_questions"] = len(request.questions)
         snapshot[f"request_{index}_candidates"] = len(group)
         snapshot[f"request_{index}_budget"] = request.budget()
 
     if failures or not responses:
-        error = failures[0] if failures else GateError(BAD_RESPONSE, "no request was sent")
+        error = failures[0][1] if failures else GateError(BAD_RESPONSE, "no request was sent")
+        for index, failure in failures[1:]:
+            warnings.append(f"request {index} also failed: {failure.code} — {failure.message}")
+        warnings.append(
+            f"{len(failures)} of {len(slices)} request(s) failed, so no candidate was judged: a "
+            "candidate set judged only in part is not a judged set. The state and questions of "
+            "every slice are on disk; re-run to judge the whole set."
+        )
         result = judging.unjudged_result(found, error, snapshot=snapshot, warnings=warnings)
     else:
         # The two global questions are asked in every slice and carry the same state, so
         # any slice answers them. The first is used, and the snapshots of the others stay
         # on disk for a reader who wants to check they agreed.
-        first = responses[0]
+        first_index, first = answered[0]
         global_quality = first.answers.get(shaping.DATA_QUALITY_ID)
         global_covers = first.answers.get(shaping.CANDIDATE_SET_COVERS_ID)
-        if len(responses) > 1:
-            for index, response in enumerate(responses[1:], start=2):
-                other = response.answers.get(shaping.DATA_QUALITY_ID)
-                if other is not None and global_quality is not None and other.choice != global_quality.choice:
-                    warnings.append(
-                        f"the data-quality question answered '{other.choice}' in request {index} "
-                        f"and '{global_quality.choice}' in request 1; the two requests carried the "
-                        "same spectrum, so this disagreement is a property of the judgement rather "
-                        "than of the data"
-                    )
+        for index, response in answered[1:]:
+            other = response.answers.get(shaping.DATA_QUALITY_ID)
+            if other is not None and global_quality is not None and other.choice != global_quality.choice:
+                warnings.append(
+                    f"the data-quality question answered '{other.choice}' in request {index} "
+                    f"and '{global_quality.choice}' in request {first_index}; the two requests "
+                    "carried the same spectrum, so this disagreement is a property of the "
+                    "judgement rather than of the data"
+                )
 
-        per_slice = _collect_per_slice(
-            slices, responses, loaded, precision_ppm, max_peaks, evidence
-        )
+        per_slice = _collect_per_slice(answered, loaded, precision_ppm, max_peaks, evidence)
         verdicts = [verdict for group in per_slice for verdict in group]
         result = judging.GateResult(
             verdicts=judging.order_verdicts(verdicts),
@@ -739,24 +757,32 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "runId": run_id,
-        "result": result.as_dict(),
+        # Small fields first, bulk last: the tool layer renders this through a 7k-character cap
+        # that cuts the tail, and `paths` is the pointer the truncation notice tells the reader to
+        # follow. Ordered after `result` (every verdict plus the whole snapshot) it was cut off at
+        # ten candidates - the default pack size.
         "summary": report.render_summary(result),
         "conclusions": list(report.summarize_conclusions(result)),
         "paths": written,
         "warnings": result.warnings,
         "readerContract": report.READER_CONTRACT,
+        "result": result.as_dict(),
     }
 
 
 def _collect_per_slice(
-    slices: Sequence[Sequence[candidates_module.Candidate]],
-    responses: Sequence[jev.JevResponse],
+    answered: Sequence[tuple[Sequence[candidates_module.Candidate], jev.JevResponse]],
     loaded: spectrum.Spectrum,
     precision_ppm: float | None,
     max_peaks: int,
     evidence: dict[str, dict[str, object]],
 ) -> list[list[judging.CandidateVerdict]]:
     """Collect each slice's verdicts against the slice's own question mapping.
+
+    Each response arrives already paired with the group it answered, so a slice whose request
+    failed simply has no entry here rather than shifting every later response onto the wrong
+    candidates. Pairing by position (`zip(slices, responses)`) is only correct while a failure
+    discards the whole run, and silently wrong the moment that changes.
 
     The request is rebuilt only to recover the question-id to candidate-id mapping, which has to
     match the mapping that produced the response. The spectrum facts are still built from the same
@@ -766,7 +792,7 @@ def _collect_per_slice(
     """
 
     groups: list[list[judging.CandidateVerdict]] = []
-    for group, response in zip(slices, responses):
+    for group, response in answered:
         request = shaping.build_request(
             peaks=loaded.peaks,
             candidates=group,
@@ -787,6 +813,52 @@ def _collect_per_slice(
     return groups
 
 
+def sibling_artifacts(result_path: pathlib.Path, run_id: str) -> dict[str, str]:
+    """The artifacts that sit beside an archive, for a report re-rendered from it.
+
+    §7 exists so that a reader can follow a path and land on something. It used to hold one fixed
+    row — the result file — which told a reader that a run that archived six files had archived
+    one; the state and questions files it did not mention are, by DEVELOPMENT §1, the only basis
+    for reproducing the judgement.
+
+    Only files that exist are listed, and the slice files are matched by an exact
+    ``<run>-p<digits>`` pattern so a neighbouring run cannot be mistaken for this one. Pointed at
+    a result file that sits outside the usual layout, every path simply fails its existence check
+    and the list degrades to the one file that was named.
+    """
+
+    root = result_path.parents[2]
+    canonical = _paths(root, run_id)
+    found = {"result": str(result_path)}
+    for name in ("raw", "report", "snapshot"):
+        if canonical[name].is_file():
+            found[name] = str(canonical[name])
+    for directory, key, extension in (
+        (canonical["state"].parent, "state", ".state"),
+        (canonical["questions"].parent, "questions", ".questions"),
+    ):
+        # Matched on the whole name: a slice file has two extensions
+        # (`<run>-p1.state.json`), and `Path.stem` keeps the first one.
+        pattern = re.compile(rf"^{re.escape(run_id)}-p(\d+){re.escape(extension)}\.json$")
+        for item in sorted(directory.glob(f"{run_id}-p*{extension}.json")):
+            match = pattern.match(item.name)
+            if match and item.is_file():
+                found[f"{key}_p{match.group(1)}"] = str(item)
+    return found
+
+
+def run_id_from_archive(path: pathlib.Path) -> str:
+    """Recover the run id from an archive's file name: ``<run>.result.json`` -> ``<run>``.
+
+    ``Path.stem`` is not enough — it removes only ``.json`` and leaves ``<run>.result``, which is
+    not the id any sibling file is named after. The report's title was wrong for the same reason,
+    so both are fixed by the one function.
+    """
+
+    suffix = ".result.json"
+    return path.name[: -len(suffix)] if path.name.endswith(suffix) else path.stem
+
+
 def op_read_archive(args: dict[str, Any]) -> dict[str, Any]:
     """Re-render a report from an existing archive. Never contacts the API."""
 
@@ -798,11 +870,11 @@ def op_read_archive(args: dict[str, Any]) -> dict[str, Any]:
         raise GateError(BAD_CONFIG, f"'{path}' does not exist")
 
     archive = judging.read_archive(path)
-    run_id = str(args.get("runId") or path.stem)
+    run_id = str(args.get("runId") or run_id_from_archive(path))
     markdown = report.render_report(
         archive,
         run_id=run_id,
-        paths={"result": str(path)},
+        paths=sibling_artifacts(path, run_id),
     )
     written: dict[str, str] = {}
     root = _output_root(args)

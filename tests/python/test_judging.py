@@ -367,6 +367,34 @@ class ArchiveAndReport(unittest.TestCase):
         for reason in expected:
             self.assertIn(reason, markdown)
 
+    def test_the_report_keeps_its_section_numbers_without_warnings(self) -> None:
+        """Section numbers are the reader's anchor; a number that depends on the data is not one."""
+
+        result = judging.unjudged_result(make_candidates(), GateError("TIMEOUT", "deadline"))
+        archive = result.as_dict()
+        archive.pop("warnings", None)
+        markdown = report.render_report(archive, run_id="gtest", paths={})
+        headings = [line.split(".")[0] for line in markdown.splitlines() if line.startswith("## ")]
+        self.assertEqual(
+            headings, ["## 0", "## 1", "## 2", "## 3", "## 4", "## 5", "## 6", "## 7"]
+        )
+        self.assertIn("（无）", markdown[markdown.index("## 6."):markdown.index("## 7.")])
+
+    def test_the_snapshot_does_not_repeat_a_field_printed_above_it(self) -> None:
+        """`delivery` is stated once, not twice under two different headings."""
+
+        result = judging.unjudged_result(
+            make_candidates(),
+            GateError("TIMEOUT", "deadline"),
+            snapshot={"delivery": "http", "precision_ppm": 3.0},
+        )
+        result.delivery = "http"
+        markdown = report.render_report(result.as_dict(), run_id="gtest", paths={})
+        self.assertIn("| delivery（SDK 或 HTTP） | http |", markdown)
+        self.assertNotIn("| delivery | http |", markdown)
+        # The rest of the snapshot is still listed.
+        self.assertIn("precision_ppm", markdown)
+
     def test_an_archive_written_before_the_field_still_reports_its_rejections(self) -> None:
         """`gate_read` must not turn an old archive's rejections into "no rejections"."""
 

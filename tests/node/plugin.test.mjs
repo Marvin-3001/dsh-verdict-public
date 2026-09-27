@@ -294,6 +294,39 @@ test('gate_check passes the amount of configuration it has', async () => {
   assert.equal(call.args.apiKeyEnv, 'TYPESAFE_API_KEY')
 })
 
+test('gate_check forwards the probe switch and the model it was asked about', async () => {
+  // Both are read by the worker and were undeclared here, so a caller had no way to ask for a
+  // check that touches no network, or to pre-flight a pinned model id.
+  const bridge = makeFakeBridge()
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const check = tools.find((tool) => tool.name === CHECK_TOOL_NAME)
+
+  await check.execute({ probeEndpoint: false, model: 'jev-1.13.0' }, {})
+  const call = bridge.calls.find((entry) => entry.op === 'check')
+  assert.equal(call.args.probeEndpoint, false)
+  assert.equal(call.args.model, 'jev-1.13.0')
+  assert.ok(
+    Object.hasOwn(check.parameters.properties, 'probeEndpoint')
+      && Object.hasOwn(check.parameters.properties, 'model'),
+    'the parameters a caller can pass must be declared, not merely accepted',
+  )
+})
+
+test('gate_check does not claim to have stayed offline', async () => {
+  // It probes reachability with one unauthenticated request, so a description or a note saying
+  // the API was never contacted would contradict the check's own output.
+  const bridge = makeFakeBridge()
+  bridge.check = async (args) => ({
+    ok: true,
+    checks: [{ name: 'endpoint reachability', status: 'ok', detail: "'https://x' answered 404" }],
+    note: 'Reachability IS probed',
+  })
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const check = tools.find((tool) => tool.name === CHECK_TOOL_NAME)
+  assert.doesNotMatch(check.description, /without contacting the API/)
+  assert.match(check.description, /unauthenticated/)
+})
+
 test('gate_read forwards the archive path', async () => {
   const bridge = makeFakeBridge()
   const tools = buildTools(bridge, makeConfig(), undefined)
@@ -399,6 +432,104 @@ test('a huge payload is truncated with a pointer to the files', async () => {
   const [block] = prepare.output.render({}, value)
   assert.match(block.text, /truncated/)
   assert.ok(block.text.length < 9000, `rendered ${block.text.length} characters`)
+  // `gate_prepare` writes nothing, so the default "the complete data is in the files named by
+  // the paths in this payload" would send the reader looking for a path that does not exist.
+  assert.doesNotMatch(block.text, /files named by the paths in this payload/)
+  assert.match(block.text, /writes no files/)
+})
+
+test('gate_judge renders a bounded, parseable payload rather than a cut-off one', async () => {
+  // The render cap cuts the tail, so rendering the whole worker value produced JSON that stopped
+  // mid-document with the paths already gone. The tool result now carries a chosen projection.
+  const bridge = makeFakeBridge()
+  const paths = {
+    state_p1: 'out/gate/states/g1-p1.state.json',
+    result: 'out/gate/results/g1.result.json',
+    report: 'out/gate/reports/g1.report.md',
+  }
+  bridge.runGate = async (args) => ({
+    ok: true,
+    runId: 'g1',
+    summary: 'gate: 40 candidate(s) judged, 39 carried forward',
+    conclusions: Array.from({ length: 40 }, (_, index) => `cand_${index} verdict=carry_forward`),
+    paths,
+    warnings: ['40 candidate(s) came from the NIST hit table.'],
+    readerContract: '> keep `verdict`, `confidence` and `reject_reason` verbatim',
+    result: {
+      data_quality: 'informative',
+      candidate_set_covers: 0.2,
+      verdicts: Array.from({ length: 40 }, (_, index) => ({
+        candidate_id: `cand_${String(index).padStart(3, '0')}`,
+        source: 'enumerated',
+        label: `C${index}H${index}Cl2O2P2S2`,
+        formula: `C${index}H${index}Cl2O2P2S2`,
+        status: 'judged',
+        verdict: index === 0 ? 'reject' : 'carry_forward',
+        confidence: 0.5,
+        reject_reason: index === 0 ? 'mass_out_of_tolerance' : null,
+        mass_error_ppm: 0.5,
+        rdbe: 2.5,
+        mass_error_acceptable: 0.04,
+        isotope_consistent: 0.33,
+        // A flat-distribution verdict: the flag is the only thing marking it undetermined.
+        ...index === 1 ? { undetermined_verdict: true } : {},
+      })),
+    },
+  })
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const judge = tools.find((tool) => tool.name === JUDGE_TOOL_NAME)
+  const value = await judge.execute({ source: 'x.csv' }, {})
+  const [block] = judge.output.render({}, value)
+
+  const [headline, ...rest] = block.text.split('\n')
+  assert.match(headline, /40 candidate\(s\) carried forward|of 40 candidate/)
+  assert.doesNotMatch(block.text, /truncated/, 'the projection must fit inside the render cap')
+
+  const preview = JSON.parse(rest.join('\n'))
+  assert.equal(preview.paths.report, paths.report)
+  assert.equal(preview.verdicts.length, 10, 'the listing is bounded')
+  assert.equal(preview.verdicts_omitted, 30)
+  assert.match(preview.note, /complete table is in/)
+  // The fields a reader must quote verbatim survive the projection.
+  assert.equal(preview.verdicts[0].verdict, 'reject')
+  assert.equal(preview.verdicts[0].reject_reason, 'mass_out_of_tolerance')
+  assert.equal(preview.verdicts[0].mass_error_ppm, 0.5)
+  // ... and so does the flag that says a verdict was not determined.
+  assert.equal(preview.verdicts[1].undetermined, true)
+  assert.equal(preview.verdicts[2].undetermined, undefined)
+  assert.equal(preview.data_quality, 'informative')
+})
+
+test('gate_judge keeps the archive paths inside the render for a small run', async () => {
+  const bridge = makeFakeBridge()
+  const paths = { result: 'out/gate/results/g1.result.json', report: 'out/gate/reports/g1.report.md' }
+  bridge.runGate = async () => ({
+    ok: true,
+    runId: 'g1',
+    summary: 'gate: 1 candidate(s) judged, 1 carried forward',
+    paths,
+    warnings: [],
+    readerContract: '> keep `verdict`, `confidence` and `reject_reason` verbatim',
+    result: { verdicts: [{ candidate_id: 'cand_001', source: 'nist_hit', label: 'X', status: 'judged', verdict: 'carry_forward', confidence: 0.9 }] },
+  })
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const judge = tools.find((tool) => tool.name === JUDGE_TOOL_NAME)
+  const value = await judge.execute({ source: 'x.csv' }, {})
+  const [block] = judge.output.render({}, value)
+  assert.ok(block.text.includes(paths.report), 'the report path must be in the tool result')
+  assert.doesNotMatch(block.text, /verdicts_omitted/)
+})
+
+test('gate_prepare says that it archived nothing', async () => {
+  const bridge = makeFakeBridge()
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const prepare = tools.find((tool) => tool.name === PREPARE_TOOL_NAME)
+  // `outputDir` comes from the schema shared with gate_judge but does not apply here: the tool
+  // accepts it and writes nothing, so the description has to say so.
+  assert.match(prepare.description, /writes nothing|does not apply/)
+  const value = await prepare.execute({ source: 'x.csv', outputDir: 'out' }, {})
+  const [block] = prepare.output.render({}, value)
+  assert.match(block.text, /gate_prepare:/)
 })
 
 test('gate_read renders the report itself, not the envelope around it', async () => {

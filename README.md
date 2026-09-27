@@ -17,8 +17,8 @@
 
 | 工具 | 作用 | 触网 | 需要 key |
 |---|---|---|---|
-| `gate_check` | 只体检：key、SDK、端点可达性、输出目录可写性、是否配了质量精度。**从不修复任何设置** | 否 | 否 |
-| `gate_prepare` | **只整形，不发送**：产出 `gate_judge` 会发出的 state 与 questions，以及 token 预算 | **否** | **否** |
+| `gate_check` | 只体检：key、SDK、端点可达性、输出目录可写性、是否配了质量精度。**从不修复任何设置**。可达性用一次未认证请求探测（不带凭据），`probeEndpoint=false` 可关闭 | 仅此一次探测（可关） | 否 |
+| `gate_prepare` | **只整形，不发送、不落盘**：产出 `gate_judge` 会发出的 state 与 questions，以及 token 预算。`outputDir` 对它不适用（只有 `gate_judge` 会把 run 存档） | **否** | **否** |
 | `gate_judge` | 主流程：整形 → 调用 Jev → 排序 → 落盘档案 → 渲染报告 | 是 | 是 |
 | `gate_read` | 只重读一份已有档案并重新渲染报告（不调用 API、不重新判定） | 否 | 否 |
 
@@ -255,10 +255,10 @@ gate_read     resultPath=<...>/output/gate/results/<run>.result.json
 ## 开发与测试
 
 ```powershell
-# Python：判定层、整形层、数字层、候选来源、失败契约（225 项）
+# Python：判定层、整形层、数字层、候选来源、失败契约（239 项）
 & .\.venv\Scripts\python.exe -m unittest discover -s tests/python -p "test_*.py" -t .
 
-# Node：插件层，使用注入的 spawn 与桩 bridge，不启动 Python、不触网（22 项）
+# Node：插件层，使用注入的 spawn 与桩 bridge，不启动 Python、不触网（27 项）
 node tests/node/plugin.test.mjs
 ```
 
