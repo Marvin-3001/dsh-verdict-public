@@ -11,7 +11,8 @@
 - **一个候选表**（CSV，格式见 [使用](#使用)）—— 通常是谱库检索的命中结果；
 - **从母离子 m/z 枚举出的元素组成** —— 由本插件计算，适用于没有库命中的情形。
 
-候选绝不会由语言模型产生。设计理由、契约与测试策略见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+候选绝不会由语言模型产生。设计理由、契约与测试策略见《dsh-gate 设计与实现说明》—— 该文档
+**不在本插件仓库内**，位于工作区 `docs/dsh-gate/dsh-gate-设计与实现说明.md`。
 
 ## 提供的工具
 
@@ -32,8 +33,8 @@
 | 1 | **TypeSafe API key** | 在 [console.typesafe.ai](https://console.typesafe.ai) 申请。没有 key 时除 `gate_judge` 外全部可用 |
 | 2 | **Python 3.11+** | 你的环境。只读峰表 CSV 时无需任何第三方包 |
 | 3 | **DeepSeek Harness**（`dsh`）以及一个 profile | 你的环境 |
-| 4 | 可选：`typesafe-sdk` | `tools/prepare-venv.ps1` 会安装。**不装也能用，功能等价** —— 插件退回官方文档化的 HTTP 端点，只用标准库 |
-| 5 | 可选：`pymzML` | 只有直接读 **mzML** 才需要。峰表 CSV 路径零依赖 |
+| 4 | 可选：`typesafe-sdk` | 写在 `requirements.txt` 里，按 §2 装。**不装也能用，功能等价** —— 插件退回官方文档化的 HTTP 端点，只用标准库 |
+| 5 | 可选：`pymzML` | 同样写在 `requirements.txt` 里。只有直接读 **mzML** 才需要，峰表 CSV 路径零依赖 |
 
 ## 安装
 
@@ -60,22 +61,51 @@ dsh --profile <profile> --dump-config | Select-String -Pattern 'id: gate' -Conte
 
 ### 2. Python 环境
 
+依赖版本写在本仓库的 `requirements.txt` 里，它是本插件 `.venv` 在 CPython 3.11.9 / Windows 上
+`python -m pip freeze` 的**原样输出**。
+
+**本仓库不含安装脚本：`requirements.txt` 就是全部依赖声明，下面两条命令即全部步骤。**
+依赖装在**本仓库目录下的 `.venv`**，因为那正是插件默认去找的解释器（见 §4）。
+
 ```powershell
-.\tools\prepare-venv.ps1
+python -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
+
+非 Windows 平台：
+
+```bash
+python3 -m venv .venv
+.venv/bin/python3 -m pip install -r requirements.txt
+```
+
+**一律写成 `<解释器> -m pip`，不要用 `.venv\Scripts\pip.exe`，也不要用 `activate`。**
+解释器本体按自身所在目录向上找 `pyvenv.cfg`，环境被移动过也照常工作；而 `pip.exe` 与
+`activate.bat` 把创建时的绝对路径写死在文件里，环境一旦移动就会失效，且 `pip.exe` 是
+**静默失败**（`exit 1`、无任何输出）。
+
+清单里的 `typesafe-sdk` 与 `pymzml` 对插件都是**可选**的——缺包时插件分别退回 HTTP 端点、
+或只支持峰表 CSV——但 pip 对 `-r` 是**整体解析**：清单里任一包找不到候选，整条命令都会失败。
+"只想装 SDK"就自己挑行装，不要指望 `-r` 装一半。
+
+正因为 `-r` 是整体解析，**退出码不能告诉你"哪部分可用"**，装完请逐个探测：
+
+```powershell
+& .\.venv\Scripts\python.exe -c "import typesafe_sdk; print('sdk ok')"
+& .\.venv\Scripts\python.exe -c "import pymzml; print('pymzml ok')"
+```
+
+任一个报 `ModuleNotFoundError` 插件都仍然可用（分别退回 HTTP 端点、或只支持峰表 CSV），
+`gate_check` 也会相应报 warn 而不是 fail。
 
 离线机器用预下载的 wheels：
 
 ```powershell
-pip download typesafe-sdk -d .\scratch\wheelhouse
-.\tools\prepare-venv.ps1 -WheelDir .\scratch\wheelhouse
+python -m pip download -r requirements.txt -d .\scratch\wheelhouse
+& .\.venv\Scripts\python.exe -m pip install --no-index --find-links .\scratch\wheelhouse -r requirements.txt
 ```
 
-SDK 装不上时脚本会说明后果并继续，插件改用 HTTP 端点。要直接读 mzML 时另行安装 `pymzML`：
-
-```powershell
-& .\.venv\Scripts\python.exe -m pip install "pymzml==2.6.0"
-```
+`--no-index` 下 pip 不查索引，只从该目录解析；目录里缺任一版本，整条命令同样会失败。
 
 ### 3. 配置 API key
 

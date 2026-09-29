@@ -223,8 +223,8 @@ def render_report(source: object, *, run_id: str, paths: Mapping[str, str]) -> s
         if model_rejected > numeric:
             lines.append(
                 "> 注意：`model_rejected`（既非质量也非同位素理由）多于数字理由。这说明判定"
-                "没有落在已算好的数字上，本插件的判定层在此数据上不值得采信（见 DEVELOPMENT.md 的"
-                "因果归因检验）。"
+                "没有落在已算好的数字上，本插件的判定层在此数据上不值得采信（因果归因检验见"
+                "《dsh-gate 设计与实现说明》§2）。"
             )
             lines.append("")
     else:

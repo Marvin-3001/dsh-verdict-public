@@ -18,11 +18,10 @@
   "files": [
     "lib",
     "python",
-    "tools",
     "cordis.patch.yml",
     "README.md",
-    "DEVELOPMENT.md",
     "LICENSE",
+    "requirements.txt",
     "!python/**/__pycache__",
     "!python/**/*.pyc"
   ],
@@ -32,7 +31,7 @@
     }
   },
   "scripts": {
-    "test:python": "python -m unittest discover -s tests/python -p \"test_*.py\"",
+    "test:python": "python -m unittest discover -s tests/python -t . -p \"test_*.py\"",
     "test:node": "node tests/node/plugin.test.mjs",
     "test": "npm run test:python && npm run test:node"
   },

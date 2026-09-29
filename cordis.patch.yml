@@ -35,8 +35,9 @@
         # than the NIST search deadline.
         requestTimeoutMs: 60000
         # Candidates packed into one request. Each candidate becomes one question,
-        # and every question sees the same state; see DEVELOPMENT.md for the token
-        # arithmetic behind this default.
+        # and every question sees the same state; the token arithmetic behind this
+        # default is in the dsh-gate design note (workspace docs/dsh-gate/, not in
+        # this repo).
         maxCandidatesPerRequest: 10
         # Total candidates considered. Beyond this the list is truncated, and the
         # count that was dropped is written into the snapshot and the report.

@@ -464,7 +464,10 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
                 else "typesafe_sdk is not importable by this interpreter; the documented HTTP "
                 "endpoint will be used instead, which works but skips the SDK's own retry policy"
             ),
-            "fix": "" if sdk_ok else "tools/prepare-venv.ps1 installs it into the plugin's .venv",
+            "fix": "" if sdk_ok else (
+                "install requirements.txt into the interpreter named by pythonPath "
+                "(see README §2). The SDK is optional and changes only the transport."
+            ),
         }
     )
 
