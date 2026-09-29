@@ -156,7 +156,7 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 | `maxPeaks` | `20` | state 中的峰数上限 |
 | `maxCandidatesPerRequest` | `10` | 单次请求打包的候选数 |
 | `maxCandidatesTotal` | `40` | 候选集总上限，超出即截断并在报告中写明 |
-| `outputDir` | 调用会话工作区 | 产物根目录 |
+| `outputDir` | 调用会话工作区的 `output/dsh-gate` | 产物根目录（本插件自己的那一层） |
 | `graceMs` | `5000` | worker 进程树终止宽限，毫秒 |
 | `autoTuneEnv` | `false` | 仅声明意图，未实现：插件不修改你的环境 |
 
@@ -201,7 +201,7 @@ gate_judge    source=<峰表 CSV 或 mzML>  hitTable=<候选表 CSV>  precursorM
 gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
 
 # 重读历史结果
-gate_read     resultPath=<...>/output/gate/results/<run>.result.json
+gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
 ```
 
 ### 参数
@@ -232,16 +232,18 @@ gate_read     resultPath=<...>/output/gate/results/<run>.result.json
 
 ### 产物
 
-默认落在调用会话工作区的 `output/gate/` 下，按 run 编号命名：
+默认落在调用会话工作区的 `output/dsh-gate/` 下，按 run 编号命名。
+统一布局下**没有多出来的一层插件名**：`outputDir` 就是下面这张表的根。要在 profile 里固定它时，
+**写到插件这一层**（`<某个目录>/output/dsh-gate`）。
 
-| 产物 | 路径 | 作用 |
+| 产物 | 路径（相对 `output/dsh-gate/`） | 作用 |
 |---|---|---|
-| state 原文 | `gate/states/<run>-p1.state.json` | 解释与复现判定结果的唯一依据 |
-| 实际发出的 questions | `gate/questions/<run>-p1.questions.json` | 同上 |
-| 结构化判定结果 | `gate/results/<run>.result.json` | 报告的渲染来源 |
-| 原始响应（含模型版本） | `gate/raw/<run>.response.json` | 确认 `confidence` 出自哪个模型版本 |
-| 报告 | `gate/reports/<run>.report.md` | 人 / agent 可读 |
-| 参数快照 | `gate/logs/<run>.snapshot.json` | 精度、上限、加合物、候选来源、分片数、截断数 |
+| state 原文 | `states/<run>-p1.state.json` | 解释与复现判定结果的唯一依据 |
+| 实际发出的 questions | `questions/<run>-p1.questions.json` | 同上 |
+| 结构化判定结果 | `results/<run>.result.json` | 报告的渲染来源 |
+| 原始响应（含模型版本） | `raw/<run>.response.json` | 确认 `confidence` 出自哪个模型版本 |
+| 报告 | `reports/<run>.report.md` | 人 / agent 可读 |
+| 参数快照 | `logs/<run>.snapshot.json` | 精度、上限、加合物、候选来源、分片数、截断数 |
 
 清单一律**逐片**列出：state 与 questions 是按请求分片写的，单次请求的 run 也带 `-p1`，
 多分片时另有 `-p2`、`-p3`。报告 §7 与工具返回的 `paths` 用的就是这些文件名，

@@ -270,7 +270,7 @@ class ReadArchive(unittest.TestCase):
         """`.stem` leaves the `.result` on, and then no sibling file matches."""
 
         self.assertEqual(
-            ops.run_id_from_archive(pathlib.Path("/out/gate/results/g20260925-145447.result.json")),
+            ops.run_id_from_archive(pathlib.Path("/out/results/g20260925-145447.result.json")),
             "g20260925-145447",
         )
         self.assertEqual(ops.run_id_from_archive(pathlib.Path("/out/odd-name.json")), "odd-name")
@@ -299,11 +299,11 @@ class ArtifactPaths(unittest.TestCase):
         for index in (1, 2, 3):
             self.assertEqual(
                 written[f"state_p{index}"],
-                str(pathlib.Path("/tmp/out/gate/states/g1-p{}.state.json".format(index))),
+                str(pathlib.Path("/tmp/out/states/g1-p{}.state.json".format(index))),
             )
             self.assertEqual(
                 written[f"questions_p{index}"],
-                str(pathlib.Path("/tmp/out/gate/questions/g1-p{}.questions.json".format(index))),
+                str(pathlib.Path("/tmp/out/questions/g1-p{}.questions.json".format(index))),
             )
 
 

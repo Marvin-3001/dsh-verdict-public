@@ -1,8 +1,11 @@
 # Virtual environment: the interpreter the worker runs under.
 .venv/
 
-# Plugin output. It lands here only when a deployment pins `outputDir` into the
-# checkout; by default it goes to the calling session's workspace instead.
+# Plugin output. It lands here only when a deployment pins `outputDir` into the checkout; by
+# default it goes to the calling session's workspace instead (<workspace>/output/dsh-gate).
+# `output_gate/` is the pre-unification name and is kept so an old local directory cannot slip
+# into a commit.
+output/
 output_gate/
 
 # Local scratch used while developing against real data.

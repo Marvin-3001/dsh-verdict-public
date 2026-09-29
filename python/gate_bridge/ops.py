@@ -26,13 +26,18 @@ from gate_core.errors import BAD_CONFIG, BAD_RESPONSE, GateError
 
 #: Directory names under the output root. The same layout the sibling plugins use: full
 #: material on disk, a bounded summary into the conversation.
+#:
+#: There is deliberately **no** plugin-named level here. The tool layer already resolves the
+#: call's output directory to ``<session workspace>/output/dsh-gate`` and passes it as
+#: ``outputDir``, so this module treats that value as the artifact root itself. Adding a
+#: ``gate`` level would produce ``output/dsh-gate/gate/...`` and put the plugin's name in two
+#: places, which is exactly the confusion the unified layout exists to remove.
 STATE_DIR = "states"
 QUESTIONS_DIR = "questions"
 RESULTS_DIR = "results"
 RAW_DIR = "raw"
 REPORTS_DIR = "reports"
 LOGS_DIR = "logs"
-GATE_DIR = "gate"
 
 
 def _output_root(args: dict[str, Any]) -> pathlib.Path | None:
@@ -47,7 +52,7 @@ def _run_id(now: float | None = None) -> str:
 
 
 def _paths(root: pathlib.Path, run_id: str) -> dict[str, pathlib.Path]:
-    base = root / GATE_DIR
+    base = root
     return {
         "state": base / STATE_DIR / f"{run_id}.state.json",
         "questions": base / QUESTIONS_DIR / f"{run_id}.questions.json",
@@ -488,7 +493,7 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
 
     output_dir = args.get("outputDir")
     if isinstance(output_dir, str) and output_dir.strip():
-        target = pathlib.Path(output_dir.strip()) / GATE_DIR
+        target = pathlib.Path(output_dir.strip())
         try:
             target.mkdir(parents=True, exist_ok=True)
             probe = target / ".write-probe"
@@ -828,9 +833,12 @@ def sibling_artifacts(result_path: pathlib.Path, run_id: str) -> dict[str, str]:
     ``<run>-p<digits>`` pattern so a neighbouring run cannot be mistaken for this one. Pointed at
     a result file that sits outside the usual layout, every path simply fails its existence check
     and the list degrades to the one file that was named.
+
+    The artifact root sits one level above ``results/`` because ``outputDir`` already names this
+    plugin's own directory (``<workspace>/output/dsh-gate``) — see the note above :func:`_paths`.
     """
 
-    root = result_path.parents[2]
+    root = result_path.parents[1]
     canonical = _paths(root, run_id)
     found = {"result": str(result_path)}
     for name in ("raw", "report", "snapshot"):
@@ -882,7 +890,7 @@ def op_read_archive(args: dict[str, Any]) -> dict[str, Any]:
     written: dict[str, str] = {}
     root = _output_root(args)
     if root is not None:
-        target = root / GATE_DIR / REPORTS_DIR / f"{run_id}.report.md"
+        target = root / REPORTS_DIR / f"{run_id}.report.md"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(markdown, encoding="utf-8")
         written["report"] = str(target)

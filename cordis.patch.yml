@@ -50,4 +50,11 @@
         # in ppm. The enumeration source (B path) refuses to run without it, because
         # enumerating elemental compositions from unit-resolution masses is
         # meaningless. Set it in the consuming profile for accurate-mass data.
+        #
+        # `outputDir` is likewise NOT pinned: the tool layer defaults it to
+        # <session workspace>/output/dsh-gate — the unified layout shared with dsh-ms and
+        # dsh-nist, each under its own name in the workspace's output/ root. If you do pin it,
+        # pin it at THAT level (`<somewhere>/output/dsh-gate`), never at the shared `output/`
+        # root: the value you give IS this plugin's artifact root, and the root would drop the
+        # plugin name and mix these files with the other two plugins'.
         autoTuneEnv: false

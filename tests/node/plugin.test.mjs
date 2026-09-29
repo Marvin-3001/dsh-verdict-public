@@ -232,7 +232,11 @@ test('gate_judge forwards every input and fills defaults from the config', async
     assert.equal(call.args.maxCandidatesTotal, 40)
     assert.equal(call.args.model, 'jev-latest')
     assert.equal(call.args.apiKeyEnv, 'TYPESAFE_API_KEY')
-    assert.ok(String(call.args.outputDir).endsWith('gate') === false)
+    assert.equal(
+      call.args.outputDir,
+      directory,
+      'an explicit outputDir is passed through unchanged: no plugin-named level is added',
+    )
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -366,7 +370,7 @@ test('the output directory falls back to the deployment setting, then the worksp
       agent: { session: { header: { cwd: directory } } },
     })
     call = bridge.calls.find((entry) => entry.op === 'runGate')
-    assert.equal(call.args.outputDir, join(directory, 'output'))
+    assert.equal(call.args.outputDir, join(directory, 'output', 'dsh-gate'))
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
