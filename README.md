@@ -19,7 +19,7 @@
 | 工具 | 作用 | 触网 | 需要 key |
 |---|---|---|---|
 | `gate_check` | 只体检：key、SDK、端点可达性、输出目录可写性、是否配了质量精度。**从不修复任何设置**。可达性用一次未认证请求探测（不带凭据），`probeEndpoint=false` 可关闭 | 仅此一次探测（可关） | 否 |
-| `gate_prepare` | **只整形，不发送、不落盘**：产出 `gate_judge` 会发出的 state 与 questions，以及 token 预算。`outputDir` 对它不适用（只有 `gate_judge` 会把 run 存档） | **否** | **否** |
+| `gate_prepare` | **只整形，不发送、不落盘**：产出 `gate_judge` 会发出的 state 与 questions，以及 token 预算。它**接受但忽略** `outputDir`（只有 `gate_judge` 会把 run 存档） | **否** | **否** |
 | `gate_judge` | 主流程：整形 → 调用 Jev → 排序 → 落盘档案 → 渲染报告 | 是 | 是 |
 | `gate_read` | 只重读一份已有档案并重新渲染报告（不调用 API、不重新判定） | 否 | 否 |
 
@@ -130,7 +130,8 @@ Copy-Item .env.example .env
 可选覆盖：`TYPESAFE_MODEL` 固定模型版本，`TYPESAFE_BASE_URL` 指向代理或自建网关。
 
 配置完成后运行 `gate_check`。它只报告，不修改任何设置；没有 key 时会说明只有 `gate_judge`
-会失败，其余三个工具照常工作。
+会失败，其余三个工具照常工作。它自己的四个参数（含关闭那次可达性探测的 `probeEndpoint`）见
+[参数](#参数)。
 
 ### 4. 在 profile 里配置本机路径
 
@@ -148,7 +149,7 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `pythonPath` | 本仓库下的 `.venv` | 装有 SDK 的解释器；路径不存在会在装配期报错 |
+| `pythonPath` | 本仓库下的 `.venv`，找不到则退回 PATH 上的 `python` | 装有 SDK 的解释器；**显式给出且路径不存在时装配期直接报错**。自动探测只认本仓库下的 `.venv`（Windows 取 `Scripts/python.exe`，其他平台取 `bin/python3` 或 `bin/python`），都没有才退回 PATH，并记一条说明这条回退的诊断日志 |
 | `apiKeyEnv` | `TYPESAFE_API_KEY` | 环境变量**名**，不是 key 本身 |
 | `model` | `jev-latest` | 固定版本 ID 更稳定，见"已知限制" |
 | `precisionPpm` | 未设 | 该部署的质量精度。**未设时枚举源拒绝运行** |
@@ -156,7 +157,7 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 | `maxPeaks` | `20` | state 中的峰数上限 |
 | `maxCandidatesPerRequest` | `10` | 单次请求打包的候选数 |
 | `maxCandidatesTotal` | `40` | 候选集总上限，超出即截断并在报告中写明 |
-| `outputDir` | 调用会话工作区的 `output/dsh-gate` | 产物根目录（本插件自己的那一层） |
+| `outputDir` | 调用会话工作区的 `output/dsh-gate`；调用不属于任何会话时不发送该键 | 产物根目录（本插件自己的那一层）。取值顺序与无会话时的行为见[参数](#参数) |
 | `graceMs` | `5000` | worker 进程树终止宽限，毫秒 |
 | `autoTuneEnv` | `false` | 仅声明意图，未实现：插件不修改你的环境 |
 
@@ -206,17 +207,43 @@ gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
 
 ### 参数
 
+下表是 `gate_prepare` 与 `gate_judge` **共用**的一组参数（同一份 schema，所以预演接受的正是判定
+接受的；两个工具的参数面不会漂移）。其中只有 `source` 是必需的，其余都可省略：
+
 | 参数 | 说明 |
 |---|---|
-| `source` | 输入文件路径：mzML，或 `mz,intensity` 两列的峰表 CSV。按**文件内容**识别，不看扩展名 |
+| `source` | **必需。** 输入文件路径：mzML，或 `mz,intensity` 两列的峰表 CSV。按**文件内容**识别，不看扩展名 |
 | `hitTable` | 候选来源 A：候选表 CSV。省略则运行候选来源 B（枚举） |
 | `precisionPpm` | 质量精度，ppm。枚举源必需；只用 `hitTable` 时可选（不设则不算质量误差、不问质量问题） |
 | `precursorMz` | 母离子 m/z，用于计算质量误差。**不从峰表推断**：分子离子无法从峰表可靠识别，错误的参考质量会让一个未被测量的证据驱动一次拒绝 |
-| `adduct` | `precursorMz` 对应哪个离子，默认 `[M+H]+`。质量误差只按这**一个**加合物计算并记录 |
+| `adduct` | `precursorMz` 对应哪个离子，默认 `[M+H]+`。质量误差只按这**一个**加合物计算并记录；枚举源则固定只枚举 `[M+H]+` |
 | `enumerateCandidates` | 强制（`true`）或禁止（`false`）枚举源。默认只在未提供 `hitTable` 时运行 |
 | `requireIntegerRdbe` | 只保留 RDBE 为整数的枚举候选（闭壳中性分子）。自由基离子应关闭 |
 | `retentionTimeMin` `msLevel` `mode` `windowMin` `mergeTolerance` | mzML 选谱参数；`nearest` / `apex` / `window` 三种模式的含义见参数说明 |
-| `maxPeaks` `maxCandidatesTotal` `maxCandidatesPerRequest` | 预算控制，见配置表 |
+| `maxPeaks` `maxCandidatesTotal` | 预算控制，覆盖配置表里的同名键 |
+| `model` | 本次调用用的模型 ID，覆盖配置表的 `model`；响应里回报的版本才是写进档案的那个 |
+| `outputDir` | 产物根目录。**`gate_judge` 与 `gate_read` 用它**；**`gate_prepare` 接受但忽略它**（见下）。相对路径按会话工作区解析；取值顺序见下 |
+
+`gate_judge` 另有 `maxCandidatesPerRequest`（单次请求打包的候选数，默认取配置表里的值）；
+`gate_read` 的参数是上面表里的 `outputDir`，加上它自己的 `resultPath`（必需）与 `runId`。
+
+`outputDir` 的取值顺序是：**本次调用传入的参数 → 配置里 pin 的值 → 会话工作区的
+`output/dsh-gate`**。**没有会话**（例如直接驱动 worker）时这三档都取不到，插件就不发 `outputDir`：
+此时 `gate_judge` 由 Python 侧落到 worker 自己的工作目录，`gate_read` 干脆不写报告文件（markdown
+仍然照常在返回值里）。正常在会话里调用不会走到这一档。
+
+`gate_check` 的参数自成一套（它只体检、不整形）：
+
+| 参数 | 说明 |
+|---|---|
+| `precisionPpm` | 只针对本次检查的质量精度，覆盖配置表里的值 |
+| `outputDir` | 换一个目录去试写（默认探调用会话工作区的 `output/dsh-gate`） |
+| `probeEndpoint` | `false` 则跳过那次未认证可达性探测，整个检查不触网 |
+| `model` | 本次检查回报的模型 ID，覆盖配置表里的值 |
+
+**`gate_prepare` 的 `outputDir` 是"接受但忽略"，不是"不需要传"。** 它为了与 `gate_judge` 共用
+同一份 schema 而保留这个参数，传进去不会报错、也不会写任何文件——预演落盘的工具是 `gate_judge`
+（见"产物"）。想要一份能留证的整形结果，就跑 `gate_judge`，之后可用 `gate_read` 重出报告。
 
 行为约定：
 
@@ -227,8 +254,12 @@ gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
   被问一次。
 - **完整峰表不进入 state。** 数千峰的谱远超请求预算；state 只放最强的 N 个峰并归一化到基峰，
   同时说明峰的总数。
-- **同位素证据只在可站得住时给出。** 观测包络从母离子 m/z 测量，且仅当基峰确实位于该 m/z 时才
-  附上。EI 数据通常没有母离子，此时不给读数、不问同位素问题，并在警告中说明原因。
+- **同位素证据只在可站得住时给出。** 观测包络只能在**前体离子**（MS1 / EI）上测：它从峰表中母离子
+  m/z 处的那个峰测量（容差 0.02 Da），且该峰必须达到基峰的 1%。达不到就不给读数、不问同位素问题，
+  并在警告中说明原因与实测百分比。**MS2 及更高（产物离子谱）一律不给同位素读数**——那里的每个峰
+  都是带自己元素组成的碎片，与前体的同位素包络相比是范畴错误，会对每个候选都产生不匹配；文件没写
+  级数而峰形又像产物离子谱时，只附一条提示（`caveat`）要你显式传 `msLevel=2`，不替你做判断。
+  EI 数据通常没有母离子峰，此时判定依赖质量误差与谱图本身。
 
 ### 产物
 
@@ -266,8 +297,10 @@ gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
   `mass_out_of_tolerance` 被拒绝。
 - **EI 数据没有同位素证据。** 单同位素峰无法从峰表识别（基峰常为碎片），因此不测量、不提问；
   此时判定依赖质量误差与谱图本身。
-- **Jev 只接受文本，且 state 加最长单个问题不超过 32k token。** 原始质谱无法直接进入请求，
-  必须先整形。这是本插件所有"只回传有界摘要"约定的来源。
+- **Jev 只接受文本，且请求有 token 上限。** 上游的约束是单次请求 64k，其中 `state` 加最长单个
+  问题不超过 32k；本插件把这条预算**守在 30000**（`shaping.STATE_BUDGET_TOKENS`），超限即拒绝
+  发送并报出 `budget_tokens`，而不是发出一个必然被 API 拒绝的请求。原始质谱无法直接进入请求，
+  必须先整形：这是本插件所有"只回传有界摘要"约定的来源。
 - **不做绘图与图谱识别。** 与"仅文本输入"不兼容。
 - **不替代任何确定性环节。** 文件格式识别、单位换算、谱图读取的正确性由产生这些文件的工具负责。
 - **不验证候选表本身是否正确。** 本插件判断的是给定谱图与给定候选的相容性；如果产生候选表的检索

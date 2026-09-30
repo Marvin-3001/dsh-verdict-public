@@ -3,10 +3,11 @@
 
 # Plugin output. It lands here only when a deployment pins `outputDir` into the checkout; by
 # default it goes to the calling session's workspace instead (<workspace>/output/dsh-gate).
-# `output_gate/` is the pre-unification name and is kept so an old local directory cannot slip
-# into a commit.
+#
+# The pre-unification name (`output_gate/`) was removed after the old tree was deleted: with
+# the migration finished there is nothing left under an old name, and a directory that
+# reappears now is one somebody created on purpose.
 output/
-output_gate/
 
 # Local scratch used while developing against real data.
 scratch/
