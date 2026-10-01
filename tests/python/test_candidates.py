@@ -33,7 +33,7 @@ def write_hits(rows: list[str]) -> pathlib.Path:
 
 class NistHitSource(unittest.TestCase):
     def test_reads_the_real_column_names(self) -> None:
-        """The columns are the ones `dsh-nist` writes, taken from its report module."""
+        """The columns match the header a library search exports."""
 
         path = write_hits(
             [

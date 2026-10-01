@@ -5,8 +5,9 @@ therefore the **only** place a candidate can enter the system, and it admits exa
 two sources:
 
 ``nist_hit``
-    A row of a ``hits.csv`` written by the sibling ``dsh-nist`` plugin. Reproducible:
-    the NIST result file, the MSP query and the parameter snapshot all exist on disk.
+    A row of a candidate table (``hits.csv``) written by a library search. Reproducible:
+    the search's result file, the query that produced it and the parameter snapshot all
+    exist on disk.
 
 ``enumerated``
     An elemental composition derived from the observed precursor m/z by
@@ -46,7 +47,7 @@ SOURCE_ENUMERATED = "enumerated"
 #: case; a deployment acquiring in another mode states its own through the `adduct` argument.
 DEFAULT_ADDUCT = "[M+H]+"
 
-#: Column names of the hit table written by ``dsh-nist``.
+#: Column names of a hit table, in the order a library search exports them.
 NIST_HIT_COLUMNS = (
     "rank",
     "match",
@@ -197,7 +198,7 @@ def load_nist_hits(
     precursor_mz: float | None = None,
     adduct: str = DEFAULT_ADDUCT,
 ) -> list[Candidate]:
-    """Read a ``hits.csv`` written by the sibling ``dsh-nist`` plugin.
+    """Read a candidate table (``hits.csv``) written by a library search.
 
     A hit whose formula the library records gets its neutral mass, RDBE, theoretical
     isotope pattern and — when a precursor m/z is supplied — its mass error computed
@@ -289,9 +290,9 @@ def load_nist_hits(
         )
 
     # The baseline: the order the library itself proposed, best first. `rank` is used when the
-    # table carries it, otherwise the file order is taken as the ranking - which is what
-    # `dsh-nist` writes. Assigning it here rather than in the caller keeps it a property of the
-    # source, so nothing downstream can accidentally recompute it from a different key.
+    # table carries it, otherwise the file order is taken as the ranking - which is what a
+    # library search exports. Assigning it here rather than in the caller keeps it a property of
+    # the source, so nothing downstream can accidentally recompute it from a different key.
     for position, candidate in enumerate(
         sorted(
             candidates,
@@ -311,7 +312,7 @@ def plausibility_notes(rdbe: float | None) -> list[str]:
     """Chemistry remarks about an enumerated composition, for the report's reader.
 
     These are **notes, not filters**. The element bounds are deliberately permissive because a
-    bound that is too tight removes the true formula silently (DEVELOPMENT §7), so compositions
+    bound that is too tight removes the true formula silently, so compositions
     that no neutral molecule can have do reach the candidate set. Dropping them would repeat that
     mistake with different bounds; annotating them lets a reader see what the enumeration did not
     decide for them.

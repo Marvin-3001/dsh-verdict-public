@@ -67,7 +67,7 @@ def _is_carried(verdict: dict[str, Any] | None) -> bool:
 
 
 def _hits_table(path: pathlib.Path, rows: list[list[Any]]) -> pathlib.Path:
-    """Write a hit table in the shape the sibling `dsh-nist` plugin produces."""
+    """Write a hit table in the shape a library search exports."""
 
     header = (
         "rank,match,reverse_match,probability,name,cas,formula,mw,library,library_id,retention_index"

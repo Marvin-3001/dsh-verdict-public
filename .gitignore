@@ -3,10 +3,6 @@
 
 # Plugin output. It lands here only when a deployment pins `outputDir` into the checkout; by
 # default it goes to the calling session's workspace instead (<workspace>/output/dsh-gate).
-#
-# The pre-unification name (`output_gate/`) was removed after the old tree was deleted: with
-# the migration finished there is nothing left under an old name, and a directory that
-# reappears now is one somebody created on purpose.
 output/
 
 # Local scratch used while developing against real data.
@@ -14,6 +10,7 @@ scratch/
 
 # Node
 node_modules/
+# No lockfile is tracked: every checkout resolves the `@deepseek-ai/*` ranges itself.
 pnpm-lock.yaml
 
 # Python

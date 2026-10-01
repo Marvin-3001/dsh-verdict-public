@@ -10,9 +10,7 @@ acceptable in context.
 
 **Every Choice offers an escape hatch.** ``insufficient_data`` appears in each one.
 Without it a model whose data does not support a judgement is forced to pick a real
-option, which converts "I cannot tell" into a false conclusion. This mirrors the rule
-the sibling ``dsh-ms`` plugin follows for tool defaults: a default has to hold for
-every legal input, not just the ones seen so far.
+option, which converts "I cannot tell" into a false conclusion.
 
 Question ids are generated from candidate ids (``verdict__cand_001``), never chosen by
 a model, so every answer can be matched back to the candidate it is about.
@@ -153,8 +151,7 @@ def build_state(
     the state are intensities in percent rather than raw counts. Only ``max_peaks`` of
     them are sent; the total is always stated, so a reader can see how much was left
     out. The full peak list never goes into a state — a 6000-peak spectrum is orders of
-    magnitude past the request budget, and the sibling plugins already write the whole
-    table to disk for exactly this reason.
+    magnitude past the request budget, and the whole table is written to disk instead.
     """
 
     ordered = sorted(peaks, key=lambda peak: peak[1], reverse=True)[:max_peaks]

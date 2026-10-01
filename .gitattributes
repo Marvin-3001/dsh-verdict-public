@@ -1,0 +1,23 @@
+# 统一行尾：文本文件一律以 LF 入库。
+#
+# 首次启用需要把已在库里的文件重新规范化一次（会是一笔只包含行尾变化的提交）：
+#
+#   git add --renormalize .
+#
+* text=auto eol=lf
+
+*.md    text
+*.js    text
+*.mjs   text
+*.json  text
+*.yml   text
+*.yaml  text
+*.py    text
+*.txt   text
+
+# 输入数据与二进制：不改行尾、不做文本 diff。
+*.mzML  binary
+*.mzXML binary
+*.raw   binary
+*.d     binary
+*.pyc   binary

@@ -8,11 +8,10 @@
 
 候选有两个来源，且都必须可复现：
 
-- **一个候选表**（CSV，格式见 [使用](#使用)）—— 通常是谱库检索的命中结果；
+- **一个候选表**（CSV，列名见[支持哪些输入](#支持哪些输入)）—— 通常是谱库检索的命中结果；
 - **从母离子 m/z 枚举出的元素组成** —— 由本插件计算，适用于没有库命中的情形。
 
-候选绝不会由语言模型产生。设计理由、契约与测试策略见《dsh-gate 设计与实现说明》—— 该文档
-**不在本插件仓库内**，位于工作区 `docs/dsh-gate/dsh-gate-设计与实现说明.md`。
+候选绝不会由语言模型产生。
 
 ## 提供的工具
 
@@ -33,8 +32,7 @@
 | 1 | **TypeSafe API key** | 在 [console.typesafe.ai](https://console.typesafe.ai) 申请。没有 key 时除 `gate_judge` 外全部可用 |
 | 2 | **Python 3.11+** | 你的环境。只读峰表 CSV 时无需任何第三方包 |
 | 3 | **DeepSeek Harness**（`dsh`）以及一个 profile | 你的环境 |
-| 4 | 可选：`typesafe-sdk` | 写在 `requirements.txt` 里，按 §2 装。**不装也能用，功能等价** —— 插件退回官方文档化的 HTTP 端点，只用标准库 |
-| 5 | 可选：`pymzML` | 同样写在 `requirements.txt` 里。只有直接读 **mzML** 才需要，峰表 CSV 路径零依赖 |
+| 4 | 可选：`typesafe-sdk`、`pymzML` | 都写在 `requirements.txt` 里。不装 SDK 就退回官方文档化的 HTTP 端点（只用标准库）；不装 `pymzML` 就只支持峰表 CSV |
 
 ## 安装
 
@@ -59,13 +57,13 @@ dsh plugin --profile <profile> add <本仓库目录>
 dsh --profile <profile> --dump-config | Select-String -Pattern 'id: gate' -Context 0,12
 ```
 
+本插件**不发布到 npm，只以 git 仓库分发**（`package.json` 里是 `"private": true`）：
+clone 这个仓库，按上面的命令把它 `add` 进 profile 即可。
+
 ### 2. Python 环境
 
-依赖版本写在本仓库的 `requirements.txt` 里，它是本插件 `.venv` 在 CPython 3.11.9 / Windows 上
-`python -m pip freeze` 的**原样输出**。
-
-**本仓库不含安装脚本：`requirements.txt` 就是全部依赖声明，下面两条命令即全部步骤。**
-依赖装在**本仓库目录下的 `.venv`**，因为那正是插件默认去找的解释器（见 §4）。
+`requirements.txt` 是本插件的全部依赖声明。依赖装在**本仓库目录下的 `.venv`**，因为那正是插件
+默认去找的解释器（见 §4）。
 
 ```powershell
 python -m venv .venv
@@ -79,33 +77,18 @@ python3 -m venv .venv
 .venv/bin/python3 -m pip install -r requirements.txt
 ```
 
-**一律写成 `<解释器> -m pip`，不要用 `.venv\Scripts\pip.exe`，也不要用 `activate`。**
-解释器本体按自身所在目录向上找 `pyvenv.cfg`，环境被移动过也照常工作；而 `pip.exe` 与
-`activate.bat` 把创建时的绝对路径写死在文件里，环境一旦移动就会失效，且 `pip.exe` 是
-**静默失败**（`exit 1`、无任何输出）。
+清单里 `typesafe-sdk` 与 `pymzML` 都是**可选**的：缺 SDK 退回官方文档化的 HTTP 端点，缺 `pymzML`
+只支持峰表 CSV。但 pip 对 `-r` 是**整体解析**，清单里任一包找不到候选、整条命令都会失败。
 
-清单里的 `typesafe-sdk` 与 `pymzml` 对插件都是**可选**的——缺包时插件分别退回 HTTP 端点、
-或只支持峰表 CSV——但 pip 对 `-r` 是**整体解析**：清单里任一包找不到候选，整条命令都会失败。
-"只想装 SDK"就自己挑行装，不要指望 `-r` 装一半。
-
-正因为 `-r` 是整体解析，**退出码不能告诉你"哪部分可用"**，装完请逐个探测：
+装完逐个确认：
 
 ```powershell
 & .\.venv\Scripts\python.exe -c "import typesafe_sdk; print('sdk ok')"
 & .\.venv\Scripts\python.exe -c "import pymzml; print('pymzml ok')"
 ```
 
-任一个报 `ModuleNotFoundError` 插件都仍然可用（分别退回 HTTP 端点、或只支持峰表 CSV），
-`gate_check` 也会相应报 warn 而不是 fail。
-
-离线机器用预下载的 wheels：
-
-```powershell
-python -m pip download -r requirements.txt -d .\scratch\wheelhouse
-& .\.venv\Scripts\python.exe -m pip install --no-index --find-links .\scratch\wheelhouse -r requirements.txt
-```
-
-`--no-index` 下 pip 不查索引，只从该目录解析；目录里缺任一版本，整条命令同样会失败。
+任一个报 `ModuleNotFoundError` 插件仍可用（分别退回 HTTP 端点、或只支持峰表 CSV），`gate_check`
+会相应报 warn 而不是 fail。
 
 ### 3. 配置 API key
 
@@ -130,8 +113,7 @@ Copy-Item .env.example .env
 可选覆盖：`TYPESAFE_MODEL` 固定模型版本，`TYPESAFE_BASE_URL` 指向代理或自建网关。
 
 配置完成后运行 `gate_check`。它只报告，不修改任何设置；没有 key 时会说明只有 `gate_judge`
-会失败，其余三个工具照常工作。它自己的四个参数（含关闭那次可达性探测的 `probeEndpoint`）见
-[参数](#参数)。
+会失败，其余三个工具照常工作。
 
 ### 4. 在 profile 里配置本机路径
 
@@ -149,7 +131,7 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `pythonPath` | 本仓库下的 `.venv`，找不到则退回 PATH 上的 `python` | 装有 SDK 的解释器；**显式给出且路径不存在时装配期直接报错**。自动探测只认本仓库下的 `.venv`（Windows 取 `Scripts/python.exe`，其他平台取 `bin/python3` 或 `bin/python`），都没有才退回 PATH，并记一条说明这条回退的诊断日志 |
+| `pythonPath` | 本仓库下的 `.venv`，找不到则退回 PATH 上的 `python` | 装有 SDK 的解释器；**显式给出且路径不存在时装配期直接报错**。自动探测只认本仓库下的 `.venv`（Windows 取 `Scripts/python.exe`，其他平台取 `bin/python3` 或 `bin/python`），都没有才退回 PATH，并记一条诊断日志 |
 | `apiKeyEnv` | `TYPESAFE_API_KEY` | 环境变量**名**，不是 key 本身 |
 | `model` | `jev-latest` | 固定版本 ID 更稳定，见"已知限制" |
 | `precisionPpm` | 未设 | 该部署的质量精度。**未设时枚举源拒绝运行** |
@@ -157,7 +139,7 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 | `maxPeaks` | `20` | state 中的峰数上限 |
 | `maxCandidatesPerRequest` | `10` | 单次请求打包的候选数 |
 | `maxCandidatesTotal` | `40` | 候选集总上限，超出即截断并在报告中写明 |
-| `outputDir` | 调用会话工作区的 `output/dsh-gate`；调用不属于任何会话时不发送该键 | 产物根目录（本插件自己的那一层）。取值顺序与无会话时的行为见[参数](#参数) |
+| `outputDir` | 调用会话工作区的 `output/dsh-gate`；调用不属于任何会话时不发送该键 | 产物根目录（本插件自己的那一层） |
 | `graceMs` | `5000` | worker 进程树终止宽限，毫秒 |
 | `autoTuneEnv` | `false` | 仅声明意图，未实现：插件不修改你的环境 |
 
@@ -165,9 +147,7 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 组成，枚举会产出一个看似完整、实则无意义的候选集，因此插件在未设置该值时拒绝枚举，而不是给出
 虚假的完整性。
 
-## 使用
-
-### 输入格式
+## 支持哪些输入
 
 `source` 接受两种文件，均按**内容**识别，不看扩展名：
 
@@ -187,6 +167,8 @@ rank,match,reverse_match,probability,name,cas,formula,mw,library,library_id,rete
 候选仍会被保留并标注，但算不出这几项。`probability`、`match`、`reverse_match`、`retention_index`
 等列会原样进入 state 供模型参考。
 
+## 使用
+
 ### 命令
 
 ```
@@ -200,15 +182,14 @@ gate_judge    source=<峰表 CSV 或 mzML>  hitTable=<候选表 CSV>  precursorM
 
 # 判定，候选从母离子枚举
 gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
-
-# 重读历史结果
-gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
 ```
+
+重读一份已有档案用 `gate_read resultPath=<...>/output/dsh-gate/results/<run>.result.json`。
 
 ### 参数
 
-下表是 `gate_prepare` 与 `gate_judge` **共用**的一组参数（同一份 schema，所以预演接受的正是判定
-接受的；两个工具的参数面不会漂移）。其中只有 `source` 是必需的，其余都可省略：
+下表是 `gate_prepare` 与 `gate_judge` **共用**的一组参数（同一份 schema，两个工具的参数面不会
+漂移）。其中只有 `source` 是必需的，其余都可省略：
 
 | 参数 | 说明 |
 |---|---|
@@ -222,15 +203,14 @@ gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
 | `retentionTimeMin` `msLevel` `mode` `windowMin` `mergeTolerance` | mzML 选谱参数；`nearest` / `apex` / `window` 三种模式的含义见参数说明 |
 | `maxPeaks` `maxCandidatesTotal` | 预算控制，覆盖配置表里的同名键 |
 | `model` | 本次调用用的模型 ID，覆盖配置表的 `model`；响应里回报的版本才是写进档案的那个 |
-| `outputDir` | 产物根目录。**`gate_judge` 与 `gate_read` 用它**；**`gate_prepare` 接受但忽略它**（见下）。相对路径按会话工作区解析；取值顺序见下 |
+| `outputDir` | 产物根目录。**`gate_judge` 与 `gate_read` 用它**；**`gate_prepare` 接受但忽略它**（见下）。相对路径按会话工作区解析 |
 
 `gate_judge` 另有 `maxCandidatesPerRequest`（单次请求打包的候选数，默认取配置表里的值）；
 `gate_read` 的参数是上面表里的 `outputDir`，加上它自己的 `resultPath`（必需）与 `runId`。
 
 `outputDir` 的取值顺序是：**本次调用传入的参数 → 配置里 pin 的值 → 会话工作区的
-`output/dsh-gate`**。**没有会话**（例如直接驱动 worker）时这三档都取不到，插件就不发 `outputDir`：
-此时 `gate_judge` 由 Python 侧落到 worker 自己的工作目录，`gate_read` 干脆不写报告文件（markdown
-仍然照常在返回值里）。正常在会话里调用不会走到这一档。
+`output/dsh-gate`**。**没有会话**（例如直接驱动 worker）时三档都取不到，插件就不发 `outputDir`：
+此时 `gate_judge` 落到 worker 自己的工作目录，`gate_read` 不写报告文件（markdown 仍在返回值里）。
 
 `gate_check` 的参数自成一套（它只体检、不整形）：
 
@@ -242,10 +222,9 @@ gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
 | `model` | 本次检查回报的模型 ID，覆盖配置表里的值 |
 
 **`gate_prepare` 的 `outputDir` 是"接受但忽略"，不是"不需要传"。** 它为了与 `gate_judge` 共用
-同一份 schema 而保留这个参数，传进去不会报错、也不会写任何文件——预演落盘的工具是 `gate_judge`
-（见"产物"）。想要一份能留证的整形结果，就跑 `gate_judge`，之后可用 `gate_read` 重出报告。
+同一份 schema 而保留这个参数，传进去不会报错、也不会写任何文件 —— 预演落盘的工具是 `gate_judge`。
 
-行为约定：
+### 行为约定
 
 - **没有候选就不判定。** 既未提供 `hitTable`、又无法从母离子枚举时，插件报错，不凭空产生候选。
 - **候选集截断会写进报告。** 超出 `maxCandidatesTotal` 时按质量误差由近到远保留，丢弃数量写入
@@ -261,11 +240,10 @@ gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
   级数而峰形又像产物离子谱时，只附一条提示（`caveat`）要你显式传 `msLevel=2`，不替你做判断。
   EI 数据通常没有母离子峰，此时判定依赖质量误差与谱图本身。
 
-### 产物
+## 产物
 
-默认落在调用会话工作区的 `output/dsh-gate/` 下，按 run 编号命名。
-统一布局下**没有多出来的一层插件名**：`outputDir` 就是下面这张表的根。要在 profile 里固定它时，
-**写到插件这一层**（`<某个目录>/output/dsh-gate`）。
+默认落在调用会话工作区的 `output/dsh-gate/` 下，按 run 编号命名。`outputDir` 就是下面这张表的根，
+插件不会再往下加一层自己的名字；要在 profile 里固定它时，写到插件这一层（`<某个目录>/output/dsh-gate`）。
 
 | 产物 | 路径（相对 `output/dsh-gate/`） | 作用 |
 |---|---|---|
@@ -276,9 +254,11 @@ gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
 | 报告 | `reports/<run>.report.md` | 人 / agent 可读 |
 | 参数快照 | `logs/<run>.snapshot.json` | 精度、上限、加合物、候选来源、分片数、截断数 |
 
-清单一律**逐片**列出：state 与 questions 是按请求分片写的，单次请求的 run 也带 `-p1`，
-多分片时另有 `-p2`、`-p3`。报告 §7 与工具返回的 `paths` 用的就是这些文件名，
-逐片留证、照着取文件都能对上。
+清单一律**逐片**列出：state 与 questions 按请求分片，单次请求的 run 也带 `-p1`，多分片时另有
+`-p2`、`-p3`。报告 §7 与工具返回的 `paths` 用的就是这些文件名。
+
+判定表按 `|mass_error_ppm|` 升序排列，不是按 `confidence`：后者是模型对自己判断的确定程度，
+不是候选为真的概率。
 
 报告顶部有一段固定位置的行为约束声明，其内容是对读者（通常是 agent）的约束：
 
@@ -286,8 +266,8 @@ gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
 > 确定性。`unjudged` 必须原样说明为"未判定"。引用候选时必须一并说明其 `source`。
 > 报告中不会出现候选集之外的化合物身份。
 
-判定表按 `|mass_error_ppm|` 升序排列，不是按 `confidence`：后者是模型对自己判断的确定程度，
-不是候选为真的概率。
+报告**章节标题中英对照、正文中文**；发给模型的判定指令与选项标签用英文（官方说明英文准确率
+最高），中文化合物名只作为数据字段出现。
 
 ## 已知限制
 
@@ -297,50 +277,25 @@ gate_read     resultPath=<...>/output/dsh-gate/results/<run>.result.json
   `mass_out_of_tolerance` 被拒绝。
 - **EI 数据没有同位素证据。** 单同位素峰无法从峰表识别（基峰常为碎片），因此不测量、不提问；
   此时判定依赖质量误差与谱图本身。
-- **Jev 只接受文本，且请求有 token 上限。** 上游的约束是单次请求 64k，其中 `state` 加最长单个
-  问题不超过 32k；本插件把这条预算**守在 30000**（`shaping.STATE_BUDGET_TOKENS`），超限即拒绝
-  发送并报出 `budget_tokens`，而不是发出一个必然被 API 拒绝的请求。原始质谱无法直接进入请求，
-  必须先整形：这是本插件所有"只回传有界摘要"约定的来源。
+- **Jev 只接受文本，且请求有 token 上限。** 上游约束是单次请求 64k，其中 `state` 加最长单个问题
+  不超过 32k；本插件把这条预算**守在 30000**（`shaping.STATE_BUDGET_TOKENS`），超限即拒绝发送并
+  报出 `budget_tokens`，而不是发出一个必然被 API 拒绝的请求。原始质谱必须先整形才能进入请求 ——
+  这是本插件所有"只回传有界摘要"约定的来源。
 - **不做绘图与图谱识别。** 与"仅文本输入"不兼容。
 - **不替代任何确定性环节。** 文件格式识别、单位换算、谱图读取的正确性由产生这些文件的工具负责。
-- **不验证候选表本身是否正确。** 本插件判断的是给定谱图与给定候选的相容性；如果产生候选表的检索
-  用了错误的档位（例如用高分辨 MS/MS 档检索标称质量 EI 谱），候选表本身就不成立，而本插件无从
-  得知这一点 —— 那属于产生候选表的那一步。
+- **不验证候选表本身是否正确。** 本插件判断的是给定谱图与给定候选的相容性；产生候选表的那一步若
+  用错了档位（例如用高分辨 MS/MS 档检索标称质量 EI 谱），候选表本身就不成立，而本插件无从得知。
 - **不读厂商原始数据**（`.d`、`.raw`）。图像、PDF、自由文本一律声明式拒绝并说明它是什么 ——
   部分解析会产出一张并非仪器实测的谱图，而下游无从分辨。
 - **候选表中没有分子式的行会被保留并标注。** 此类候选算不出精确质量、RDBE 与理论同位素；丢弃它
   等于在不说明的情况下缩小候选集。
 - **枚举源的候选集偏宽。** 元素上下限默认宽松，会出现化学上不太可能的组成。这是刻意的取舍：
   过紧会静默丢掉真解。需要收窄可修改 `chemistry.DEFAULT_BOUNDS`。
-- **模型别名会漂移。** `jev-latest` 随新版本移动，同一批数据在不同时间可能得到不同判定。按某个
-  版本调过阈值后应固定版本 ID；每次响应的 `model` 字段都会写入档案。
-- **判定指令与选项标签使用英文。** 官方说明英文准确率最高，CJK 可用但不等同；中文化合物名只作为
-  数据字段出现。
+- **模型别名会漂移。** `jev-latest` 随新版本移动，同一批数据在不同时间可能得到不同判定；按某个
+  版本调过阈值后应固定版本 ID。每次响应的 `model` 字段都会写入档案。
 
-## 开发与测试
+## 参与开发
 
-```powershell
-# Python：判定层、整形层、数字层、候选来源、失败契约（239 项）
-& .\.venv\Scripts\python.exe -m unittest discover -s tests/python -p "test_*.py" -t .
-
-# Node：插件层，使用注入的 spawn 与桩 bridge，不启动 Python、不触网（27 项）
-node tests/node/plugin.test.mjs
-```
-
-需要 API key 的验收不在测试套件内（有费用且依赖模型版本），运行方式：
-
-```powershell
-$env:DSH_GATE_SAMPLE = '<峰表 CSV 或 mzML>'
-cd python
-python -m gate_bridge.acceptance
-```
-
-它执行四项检查：**注入控制**、**精度扰动曲线**（1/3/10/30/50 ppm 下的判定与 confidence）、
-**单变量归因**、**重复性**。`node tests/acceptance.mjs` 是同一实现的转发入口；在受限沙箱中
-Node 无法以管道方式启动子进程，此时应使用上面的 Python 入口。
-
-**修改插件代码后，当前会话中已在运行的 Python worker 仍会执行旧代码**，需清理该进程或重启
-`dsh web`。
 
 ## 许可与合规
 

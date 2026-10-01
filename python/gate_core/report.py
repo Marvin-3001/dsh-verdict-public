@@ -1,10 +1,9 @@
 """Rendering the readable report.
 
 The report is rendered **from the archived result file**, not re-derived from live
-objects, so what a reader sees is exactly what was stored. That matters for the same
-reason the sibling ``dsh-nist`` plugin writes a parameter snapshot: a result without the
-settings it ran under cannot be explained, and one that cannot be explained cannot be
-reproduced.
+objects, so what a reader sees is exactly what was stored. That matters because a result
+without the settings it ran under cannot be explained, and one that cannot be explained
+cannot be reproduced — which is why every run writes a parameter snapshot.
 
 The report opens with a fixed block that constrains its reader. The reader is normally
 an agent, and an agent asked to "explain these results" will otherwise upgrade a
@@ -223,8 +222,8 @@ def render_report(source: object, *, run_id: str, paths: Mapping[str, str]) -> s
         if model_rejected > numeric:
             lines.append(
                 "> 注意：`model_rejected`（既非质量也非同位素理由）多于数字理由。这说明判定"
-                "没有落在已算好的数字上，本插件的判定层在此数据上不值得采信（因果归因检验见"
-                "《dsh-gate 设计与实现说明》§2）。"
+                "没有落在已算好的数字上，本插件的判定层在此数据上不值得采信：此时的 "
+                "`confidence` 反映的是模型对自己的判断有多确定，不是化学证据。"
             )
             lines.append("")
     else:
@@ -282,8 +281,7 @@ def render_summary(result: judging.GateResult, *, limit: int = 5) -> str:
     """One line for the tool layer, plus the table head.
 
     Bounded on purpose: the complete table and the full evidence are on disk, and only a
-    summary is rendered into the conversation, the same convention the sibling plugins
-    follow.
+    summary is rendered into the conversation.
     """
 
     lines: list[str] = []

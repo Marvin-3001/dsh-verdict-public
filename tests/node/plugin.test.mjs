@@ -29,7 +29,7 @@ import {
 /** The four tools this plugin must contribute, in registration order. */
 const EXPECTED_TOOLS = [CHECK_TOOL_NAME, PREPARE_TOOL_NAME, JUDGE_TOOL_NAME, READ_TOOL_NAME]
 
-/** A peak CSV as the sibling plugin's `ms_spectrum` would write it. */
+/** A peak CSV in the documented `mz,intensity` shape. */
 function writePeakCsv(directory) {
   const path = join(directory, 'spectrum.csv')
   const rows = [
@@ -40,7 +40,7 @@ function writePeakCsv(directory) {
   return path
 }
 
-/** A hit table as the sibling plugin's `nist_search` would write it. */
+/** A hit table in the column order a library search exports. */
 function writeHitsCsv(directory) {
   const path = join(directory, 'sample.hits.csv')
   writeFileSync(

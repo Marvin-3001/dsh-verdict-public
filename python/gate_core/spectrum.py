@@ -1,17 +1,16 @@
 """Reading a spectrum from a file.
 
-Two input shapes are accepted, both of which the sibling plugins already produce:
+Two input shapes are accepted:
 
-* a **peak CSV** with ``mz,intensity`` columns, as written by ``dsh-ms``'s
-  ``ms_spectrum`` — pure standard library, no third-party package;
-* an **mzML** file as produced by ``dsh-ms``'s ``ms_convert`` — needs ``pymzML``, and
-  is imported lazily so the peak-CSV path keeps working without it.
+* a **peak CSV** with ``mz,intensity`` columns — pure standard library, no third-party
+  package;
+* an **mzML** file — needs ``pymzML``, and is imported lazily so the peak-CSV path keeps
+  working without it.
 
 What is deliberately **not** accepted: vendor raw data (``.d``, ``.raw``), images, PDFs
-and free text. Each is refused by content with a message saying what the file appears
-to be, in the same spirit as the sibling ``dsh-ms`` plugin's format detection. The
-alternative — guessing at a partial parse — would produce a plausible spectrum that is
-not the one the instrument measured, and nothing downstream could tell.
+and free text. Each is refused by content with a message saying what the file appears to
+be. The alternative — guessing at a partial parse — would produce a plausible spectrum
+that is not the one the instrument measured, and nothing downstream could tell.
 
 Reading one mzML/peak file never touches the network, and this module holds no state
 between calls: a spectrum is a value.
@@ -322,9 +321,9 @@ def unsupported_message(path: pathlib.Path) -> str:
 
     if path.is_dir():
         return (
-            f"'{path}' is a directory, which this plugin does not read: vendor raw data is "
-            "the sibling `dsh-ms` plugin's job. Convert it first (`ms_convert`) and pass the "
-            "resulting mzML, or pass a peak CSV written by `ms_spectrum`."
+            f"'{path}' is a directory, which this plugin does not read: directory-shaped raw "
+            "data belongs to the tool that converts it. Convert it to mzML first and pass that, "
+            "or pass a peak CSV with 'mz,intensity' columns."
         )
     with path.open("rb") as handle:
         head = handle.read(8)
@@ -339,8 +338,7 @@ def unsupported_message(path: pathlib.Path) -> str:
         )
     return (
         f"'{path}' is not an mzML file and not a peak CSV with 'mz,intensity' columns. "
-        "Accepted inputs are the two files the sibling plugins produce: `ms_convert` output "
-        "(mzML) and `ms_spectrum` output (peak CSV)."
+        "Accepted inputs are an mzML file and a two-column peak CSV."
     )
 
 
@@ -362,7 +360,7 @@ def read_peak_csv(path: pathlib.Path) -> Spectrum:
             raise GateError(
                 UNSUPPORTED_INPUT,
                 f"'{path}' has header {header[:2]!r}, not a peak table. Expected a first row "
-                "of 'mz,intensity', as written by the sibling plugin's `ms_spectrum`.",
+                "of 'mz,intensity'.",
             )
 
         mz: list[float] = []
@@ -431,8 +429,8 @@ def read_mzml_spectrum(
         raise GateError(
             UNSUPPORTED_INPUT,
             "reading mzML needs the pymzML package, which the interpreter running this "
-            "plugin does not have. Install it (see README), or pass a peak CSV written by "
-            "the sibling plugin's `ms_spectrum` instead.",
+            "plugin does not have. Install it (see README), or pass a two-column peak CSV "
+            "with 'mz,intensity' columns instead.",
         ) from error
 
     reader = pymzml.run.Reader(str(path))
@@ -547,8 +545,7 @@ def _retention_time_of(run_spectrum: object) -> float | None:
     """The scan's retention time in minutes.
 
     pymzML reports seconds in ``scan_time``; the conversion is done here once so every
-    other module can assume minutes, which is what the mzML standard and the sibling
-    plugins use.
+    other module can assume minutes, which is what the mzML standard uses.
     """
 
     scan_time = getattr(run_spectrum, "scan_time", None)

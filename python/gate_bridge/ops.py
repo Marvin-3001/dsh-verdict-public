@@ -24,8 +24,8 @@ from gate_core import candidates as candidates_module
 from gate_core import chemistry, jev, judging, report, shaping, spectrum
 from gate_core.errors import BAD_CONFIG, BAD_RESPONSE, GateError
 
-#: Directory names under the output root. The same layout the sibling plugins use: full
-#: material on disk, a bounded summary into the conversation.
+#: Directory names under the output root. Full material on disk, a bounded summary into
+#: the conversation.
 #:
 #: There is deliberately **no** plugin-named level here. The tool layer already resolves the
 #: call's output directory to ``<session workspace>/output/dsh-gate`` and passes it as
@@ -267,8 +267,8 @@ def _build_candidates(
     if not groups:
         raise GateError(
             BAD_CONFIG,
-            "no candidate source was given. Supply `hitTable` (a hits.csv from the sibling "
-            "`dsh-nist` plugin) or let the enumeration run from a precursor m/z with "
+            "no candidate source was given. Supply `hitTable` (a candidate table CSV) or let "
+            "the enumeration run from a precursor m/z with "
             "`precisionPpm` set. This plugin never invents a candidate.",
         )
 
@@ -826,8 +826,8 @@ def sibling_artifacts(result_path: pathlib.Path, run_id: str) -> dict[str, str]:
 
     §7 exists so that a reader can follow a path and land on something. It used to hold one fixed
     row — the result file — which told a reader that a run that archived six files had archived
-    one; the state and questions files it did not mention are, by DEVELOPMENT §1, the only basis
-    for reproducing the judgement.
+    one; the state and questions files it did not mention are the only basis for reproducing the
+    judgement.
 
     Only files that exist are listed, and the slice files are matched by an exact
     ``<run>-p<digits>`` pattern so a neighbouring run cannot be mistaken for this one. Pointed at

@@ -91,11 +91,12 @@ class RefusalMessages(unittest.TestCase):
         self.assertIn("mzML", message)
         self.assertIn("mz,intensity", message)
 
-    def test_a_directory_refusal_points_at_the_sibling_plugin(self) -> None:
+    def test_a_directory_refusal_says_how_to_convert_it(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             message = spectrum.unsupported_message(pathlib.Path(directory))
-        self.assertIn("dsh-ms", message)
-        self.assertIn("ms_convert", message)
+        self.assertIn("directory", message)
+        self.assertIn("mzML", message)
+        self.assertIn("mz,intensity", message)
 
     def test_reading_an_unsupported_file_raises_with_the_message(self) -> None:
         path = write_text(".txt", "prose\n")
@@ -143,10 +144,10 @@ class PeakCsv(unittest.TestCase):
         with self.assertRaises(GateError) as caught:
             spectrum.read_peak_csv(path)
         self.assertEqual(caught.exception.code, "UNSUPPORTED_INPUT")
-        self.assertIn("ms_spectrum", caught.exception.message)
+        self.assertIn("mz,intensity", caught.exception.message)
 
     def test_a_bom_is_tolerated(self) -> None:
-        """Files written on Windows often start with one; the sibling plugin's do too."""
+        """Files written on Windows often start with one."""
 
         path = write_bytes(".csv", "\ufeffmz,intensity\n100,5\n".encode("utf-8"))
         loaded = spectrum.read_peak_csv(path)

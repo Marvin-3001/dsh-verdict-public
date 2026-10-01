@@ -1,17 +1,16 @@
 """Line-delimited JSON worker for the gate tools.
 
-Protocol, identical to the sibling ``dsh-nist`` and ``dsh-ms`` bridges so one mental
-model covers all three:
+Protocol:
 
     request   {"id": <number>, "op": "<name>", "args": {...}}
     response  {"id": <number>, "ok": true,  "value": {...}}
     or        {"id": <number>, "ok": false, "error": {"code": ..., "message": ...}}
 
 A malformed or failing line affects only that line: the worker never exits because of one
-bad request, and a traceback never crosses the process boundary. Unlike the NIST bridge
-this worker holds **no** global lock — the judgement API is stateless HTTP with no shared
-working directory, so there is nothing to serialize beyond the request/response pairing
-the Node bridge already enforces.
+bad request, and a traceback never crosses the process boundary. This worker holds **no**
+global lock — the judgement API is stateless HTTP with no shared working directory, so
+there is nothing to serialize beyond the request/response pairing the Node bridge already
+enforces.
 """
 
 from __future__ import annotations
