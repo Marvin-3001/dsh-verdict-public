@@ -3,6 +3,11 @@
 No test here contacts the API. What is tested is exactly what the plugin promises when
 the API is unreachable, slow, rate-limiting or answering something unexpected: a typed
 failure that becomes ``unjudged`` upstream, and never a verdict.
+
+That promise holds only if each case runs on the transport it is about. ``judge`` prefers
+the SDK whenever it is importable, so the classes that drive the HTTP path through an
+injected ``opener`` pin ``sdk_available`` to False in ``setUp``; the SDK path itself is
+covered by :class:`SdkPath`, which stubs the call instead of reaching the network.
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ import pathlib
 import tempfile
 import unittest
 import urllib.error
+from unittest import mock
 
 from gate_core import jev
 from gate_core.errors import GateError
@@ -243,7 +249,27 @@ class Endpoints(unittest.TestCase):
         self.assertNotIn(f"{jev.ENDPOINT_PATH}{jev.ENDPOINT_PATH}", config.endpoint)
 
 
+def pin_http_only(case: unittest.TestCase) -> None:
+    """Make ``judge`` take the HTTP path for the duration of one test case.
+
+    ``judge`` prefers the SDK whenever it is importable, and the injected ``opener`` /
+    ``sleep`` are consulted only on the HTTP path. A machine set up from the README has
+    the SDK installed (``requirements.txt`` pins it), so without this the cases below
+    would call the real API with a dummy key and then assert on a 401 instead of on their
+    own stub.
+    """
+
+    patcher = mock.patch.object(jev, "sdk_available", return_value=False)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+
+
 class Transport(unittest.TestCase):
+    def setUp(self) -> None:
+        """Drive the HTTP path. ``judge`` would otherwise prefer an importable SDK."""
+
+        pin_http_only(self)
+
     def _config(self) -> jev.JevConfig:
         return jev.JevConfig(api_key="k", attempts=1, timeout_s=1.0)
 
@@ -345,6 +371,11 @@ class Transport(unittest.TestCase):
 
 
 class Retry(unittest.TestCase):
+    def setUp(self) -> None:
+        """Drive the HTTP path. ``judge`` would otherwise prefer an importable SDK."""
+
+        pin_http_only(self)
+
     def test_a_rate_limit_is_retried_and_then_succeeds(self) -> None:
         attempts: list[int] = []
         slept: list[float] = []
@@ -403,6 +434,39 @@ class Retry(unittest.TestCase):
             jev.judge({"a": 1}, QUESTIONS, config, opener=opener, sleep=lambda _s: None)
         self.assertEqual(caught.exception.code, "SCHEMA_VIOLATION")
         self.assertEqual(len(attempts), 1)
+
+
+class SdkPath(unittest.TestCase):
+    """Which transport ``judge`` picks, in both directions.
+
+    The classes above pin the HTTP path; these two pin the rule they pinned it *against*,
+    so "always take HTTP" cannot be introduced without a failure here. ``sdk_available``
+    is patched rather than read, so both assertions hold on a machine with the SDK and on
+    one without it.
+    """
+
+    def test_the_sdk_is_used_when_it_is_importable(self) -> None:
+        with mock.patch.object(jev, "sdk_available", return_value=True), mock.patch.object(
+            jev, "_call_via_sdk", return_value=GOOD_RESPONSE
+        ) as sdk:
+            response = jev.judge({"a": 1}, QUESTIONS, jev.JevConfig(api_key="k"))
+
+        self.assertEqual(sdk.call_count, 1)
+        self.assertEqual(response.delivery, "typesafe_sdk")
+        self.assertEqual(response.answers["is_ok"].noul or 0.0, 0.77)
+
+    def test_the_http_path_is_used_when_the_sdk_is_absent(self) -> None:
+        called: list[int] = []
+
+        def opener(request: object, timeout: float | None = None) -> FakeResponse:
+            called.append(1)
+            return FakeResponse(json.dumps(GOOD_RESPONSE).encode("utf-8"))
+
+        with mock.patch.object(jev, "sdk_available", return_value=False):
+            response = jev.judge({"a": 1}, QUESTIONS, jev.JevConfig(api_key="k"), opener=opener)
+
+        self.assertEqual(len(called), 1)
+        self.assertEqual(response.delivery, "http")
 
 
 if __name__ == "__main__":
