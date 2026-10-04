@@ -20,6 +20,7 @@ behind a dependency.
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
 import time
@@ -29,6 +30,7 @@ from dataclasses import dataclass, field
 
 from .errors import (
     GateError,
+    BAD_CONFIG,
     BAD_RESPONSE,
     NETWORK,
     NO_API_KEY,
@@ -49,13 +51,39 @@ DEFAULT_BASE_URL = "https://api.typesafe.ai"
 #: The path the SDK appends to its base URL.
 ENDPOINT_PATH = "/v1/systemone"
 
+#: Canonical environment-variable prefix. It names the **wire protocol** every supported
+#: backend speaks (``POST /v1/systemone``), not the vendor, because a deployment may point this
+#: plugin at the hosted API or at a self-hosted service implementing the same contract.
+ENV_PREFIX = "SYSTEMONE_"
+
+#: The prefix this plugin used while it supported a single hosted backend. Still read, so an
+#: existing ``.env`` keeps working; no longer written into the documentation or the template.
+LEGACY_ENV_PREFIX = "TYPESAFE_"
+
 #: Environment variable holding the API key. Overridable per deployment, so the key
 #: never has to live in a plugin configuration file.
-DEFAULT_API_KEY_ENV = "TYPESAFE_API_KEY"
+DEFAULT_API_KEY_ENV = f"{ENV_PREFIX}API_KEY"
+
+#: Every setting that may come from the environment or the ``.env`` file, as the variable names
+#: to try **in order**: canonical name first, legacy alias second. A setting with one name has a
+#: one-element tuple. Adding a backend adds a value here, never a new code path — every setting
+#: below resolves through the same function.
+ENV_SETTINGS: dict[str, tuple[str, ...]] = {
+    "api_key": (f"{ENV_PREFIX}API_KEY", f"{LEGACY_ENV_PREFIX}API_KEY"),
+    "base_url": (f"{ENV_PREFIX}BASE_URL", f"{LEGACY_ENV_PREFIX}BASE_URL"),
+    "model": (f"{ENV_PREFIX}MODEL", f"{LEGACY_ENV_PREFIX}MODEL"),
+    "timeout_ms": (f"{ENV_PREFIX}TIMEOUT_MS",),
+    "max_peaks": (f"{ENV_PREFIX}MAX_PEAKS",),
+    "max_candidates_total": (f"{ENV_PREFIX}MAX_CANDIDATES_TOTAL",),
+    "max_candidates_per_request": (f"{ENV_PREFIX}MAX_CANDIDATES_PER_REQUEST",),
+}
 
 #: Default model alias. A version id is better once a threshold has been tuned against
 #: it, because an alias moves with new releases.
 DEFAULT_MODEL = "jev-latest"
+
+#: Default per-request deadline, in seconds, when nothing else names one.
+DEFAULT_TIMEOUT_S = 60.0
 
 #: Attempts for a retryable transport failure (429 or a 5xx).
 DEFAULT_ATTEMPTS = 4
@@ -86,11 +114,16 @@ class JevConfig:
     api_key_env: str = DEFAULT_API_KEY_ENV
     model: str = DEFAULT_MODEL
     base_url: str = DEFAULT_BASE_URL
-    timeout_s: float = 60.0
+    timeout_s: float = DEFAULT_TIMEOUT_S
     attempts: int = DEFAULT_ATTEMPTS
     backoff_s: float = DEFAULT_BACKOFF_S
-    #: Where the key was found, for diagnostics. Never the key itself.
+    #: Where each value was found, for diagnostics. Never a key. "default" means nothing named
+    #: it. These exist so a reader can tell *which layer won* after a backend switch, instead of
+    #: inferring it from a 401.
     key_source: str = "unset"
+    model_source: str = "default"
+    base_url_source: str = "default"
+    timeout_source: str = "default"
 
     @property
     def endpoint(self) -> str:
@@ -140,49 +173,159 @@ def read_env_file(path: pathlib.Path) -> dict[str, str]:
     return values
 
 
+def load_env_file(env_file: pathlib.Path | None = None) -> tuple[dict[str, str], pathlib.Path]:
+    """Read the deployment's ``.env``, and report which file that was.
+
+    Returning the path as well is deliberate: every diagnostic that says "this value came from
+    the ``.env`` file" has to be able to name *which* file, or a reader cannot tell a stale copy
+    from the one they just edited.
+    """
+
+    path = env_file if env_file is not None else default_env_file()
+    return read_env_file(path), path
+
+
+def env_names(setting: str, *, primary: str | None = None) -> tuple[str, ...]:
+    """The variable names to search for one setting, in order.
+
+    ``primary`` is a name the deployment chose itself (``apiKeyEnv``). When it is one of the
+    setting's own names it is searched first and its counterpart second, so the deployment's
+    choice still decides which of the two wins. A name that is not one of them is used **alone**:
+    a custom variable name means that variable, not "that variable or the standard one".
+    """
+
+    names = ENV_SETTINGS[setting]
+    if primary is None or not primary.strip():
+        return names
+    chosen = primary.strip()
+    if chosen not in names:
+        return (chosen,)
+    return (chosen, *(name for name in names if name != chosen))
+
+
+def resolve_setting(
+    setting: str,
+    *,
+    values: dict[str, str] | None = None,
+    path: pathlib.Path | None = None,
+    primary: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Resolve one textual setting: process environment first, then the ``.env`` file.
+
+    Returns ``(value, source)``, where the source names the variable **and** the layer it came
+    from — never the value, because a value may be a key. ``(None, None)`` means nothing named it.
+    """
+
+    names = env_names(setting, primary=primary)
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value, f"environment variable {name}"
+    for name in names:
+        value = str((values or {}).get(name, "")).strip()
+        if value:
+            label = str(path) if path is not None else "the .env file"
+            return value, f"{label} ({name})"
+    return None, None
+
+
+def resolve_int(
+    setting: str,
+    *,
+    param: object = None,
+    default: int,
+    values: dict[str, str] | None = None,
+    path: pathlib.Path | None = None,
+) -> tuple[int, str | None]:
+    """Resolve a positive integer: explicit parameter, then env, then ``.env``, then default.
+
+    A value that is present but not a positive integer is **refused**, not ignored. Silently
+    falling back to the default would shape a request with a number the deployment did not
+    choose, which is the class of quiet substitution this module exists to prevent.
+    """
+
+    if param is not None:
+        integral = isinstance(param, (int, float)) and not isinstance(param, bool) and param == int(param)
+        if not integral or param <= 0:
+            raise GateError(BAD_CONFIG, f"{setting} must be a positive integer, got {param!r}")
+        return int(param), "parameter"
+    text, source = resolve_setting(setting, values=values, path=path)
+    if text is None:
+        return default, None
+    try:
+        number = int(text)
+    except ValueError as error:
+        raise GateError(BAD_CONFIG, f"{source} holds '{text}', which is not a whole number") from error
+    if number <= 0:
+        raise GateError(BAD_CONFIG, f"{source} is {number}, which is not a positive integer")
+    return number, source
+
+
+def _positive_seconds(value: object, source: str, *, milliseconds: bool = False) -> float:
+    """Convert a deadline to seconds, refusing anything that is not a positive finite number."""
+
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError) as error:
+        raise GateError(BAD_CONFIG, f"{source} holds {value!r}, which is not a number") from error
+    if not math.isfinite(number) or number <= 0:
+        unit = "milliseconds" if milliseconds else "seconds"
+        raise GateError(BAD_CONFIG, f"{source} is {value!r}, which is not a positive number of {unit}")
+    return number / 1000.0 if milliseconds else number
+
+
 def load_config(
     *,
     api_key_env: str = DEFAULT_API_KEY_ENV,
     model: str | None = None,
     base_url: str | None = None,
-    timeout_s: float = 60.0,
+    timeout_s: float | None = None,
     env_file: pathlib.Path | None = None,
 ) -> JevConfig:
-    """Resolve the API key and endpoint.
+    """Resolve where to send a request, with which credentials, and how long to wait.
 
-    The key is looked for in the process environment first, then in a ``.env`` file
-    beside this plugin's ``package.json``. Environment first is deliberate: it is the
-    path a deployment can set without touching the checkout, and the one that keeps a
-    key out of any file that could be committed.
+    One chain for every setting: **explicit parameter > process environment > ``.env`` > compiled
+    default**. The Node layer applies the same chain when it decides whether to forward a value at
+    all, so a key named in the ``.env`` file is not forwarded — that is what lets the file outrank
+    the deployment profile without the profile having to be edited.
 
-    A missing key is **not** an error here. ``gate_prepare`` and the whole shaping path
-    work without a key, and ``gate_check`` exists to report the absence; only an actual
-    judgement needs one, and that is where the failure is raised.
+    A missing key is **not** an error here. ``gate_prepare`` and the whole shaping path work
+    without a key, and ``gate_check`` exists to report the absence; only an actual judgement needs
+    one, and that is where the failure is raised.
     """
 
-    resolved_env = api_key_env or DEFAULT_API_KEY_ENV
-    key = os.environ.get(resolved_env, "").strip()
-    source = f"environment variable {resolved_env}" if key else "unset"
+    values, path = load_env_file(env_file)
+    resolved_env = (api_key_env or "").strip() or DEFAULT_API_KEY_ENV
 
-    file_path = env_file if env_file is not None else default_env_file()
-    if not key and file_path is not None:
-        from_file = read_env_file(file_path).get(resolved_env, "").strip()
-        if from_file:
-            key = from_file
-            source = f"{file_path}"
+    key, key_source = resolve_setting("api_key", values=values, path=path, primary=resolved_env)
+    file_model, model_source = resolve_setting("model", values=values, path=path)
+    file_base, base_source = resolve_setting("base_url", values=values, path=path)
+    file_timeout, timeout_source = resolve_setting("timeout_ms", values=values, path=path)
 
-    resolved_model = (model or os.environ.get("TYPESAFE_MODEL", "")).strip() or DEFAULT_MODEL
-    resolved_base = normalize_base_url(
-        (base_url or os.environ.get("TYPESAFE_BASE_URL", "")).strip() or DEFAULT_BASE_URL
-    )
+    given_model = (model or "").strip()
+    given_base = (base_url or "").strip()
+    resolved_model = given_model or file_model or DEFAULT_MODEL
+    resolved_base = normalize_base_url(given_base or file_base or DEFAULT_BASE_URL)
+
+    if timeout_s is not None:
+        resolved_timeout: float = _positive_seconds(timeout_s, "the timeout_s parameter")
+        timeout_source = "parameter"
+    elif file_timeout is not None:
+        resolved_timeout = _positive_seconds(file_timeout, timeout_source or "the .env file", milliseconds=True)
+    else:
+        resolved_timeout, timeout_source = DEFAULT_TIMEOUT_S, "default"
 
     return JevConfig(
         api_key=key or None,
         api_key_env=resolved_env,
         model=resolved_model,
         base_url=resolved_base,
-        timeout_s=timeout_s,
-        key_source=source,
+        timeout_s=resolved_timeout,
+        attempts=DEFAULT_ATTEMPTS,
+        key_source=key_source or "unset",
+        model_source="parameter" if given_model else (model_source or "default"),
+        base_url_source="parameter" if given_base else (base_source or "default"),
+        timeout_source=timeout_source or "default",
     )
 
 
@@ -222,8 +365,11 @@ def describe_environment(config: JevConfig) -> dict[str, object]:
         "sdk_available": sdk_available(),
         "sdk_version": _sdk_version(),
         "model": config.model,
+        "model_source": config.model_source,
         "base_url": config.base_url,
+        "base_url_source": config.base_url_source,
         "timeout_s": config.timeout_s,
+        "timeout_source": config.timeout_source,
         "delivery": (
             "typesafe_sdk"
             if sdk_available()

@@ -124,15 +124,51 @@ def _precision(args: dict[str, Any]) -> float | None:
     return number
 
 
-def _int_arg(args: dict[str, Any], name: str, default: int, minimum: int = 1) -> int:
-    value = args.get(name, default)
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        raise GateError(BAD_CONFIG, f"{name} must be an integer, got {value!r}") from None
-    if number < minimum:
-        raise GateError(BAD_CONFIG, f"{name} must be at least {minimum}, got {number}")
+def _env_file(args: dict[str, Any]) -> pathlib.Path | None:
+    """The `.env` this call was told to read, or ``None`` for the plugin's own.
+
+    The Node layer resolves the same path and forwards it, so both sides read one file. That
+    matters: a value named in the file is deliberately *not* forwarded by that layer, which is
+    what lets the file outrank the deployment profile without the profile being edited.
+    """
+
+    value = args.get("envFile")
+    return pathlib.Path(str(value)) if isinstance(value, str) and value.strip() else None
+
+
+def _setting_int(args: dict[str, Any], name: str, setting: str, default: int) -> int:
+    """An integer setting: request argument, then environment, then `.env`, then the default.
+
+    ``name`` is the argument spelling (``maxPeaks``), ``setting`` the ``.env`` setting
+    (``max_peaks`` → ``SYSTEMONE_MAX_PEAKS``). A value that is present but unusable is refused
+    rather than replaced by the default — see :func:`gate_core.jev.resolve_int`.
+    """
+
+    values, path = jev.load_env_file(_env_file(args))
+    number, _source = jev.resolve_int(
+        setting, param=args.get(name), default=default, values=values, path=path
+    )
     return number
+
+
+def _timeout_s(args: dict[str, Any]) -> float | None:
+    """The per-request deadline in seconds, or ``None`` when this call names none.
+
+    ``None`` is not "no deadline": it hands the decision to the resolution chain, so a `.env`
+    that names ``SYSTEMONE_TIMEOUT_MS`` is honoured. Defaulting here instead would pin every
+    deployment to one compiled number and hide the file.
+    """
+
+    value = args.get("requestTimeoutMs")
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise GateError(BAD_CONFIG, f"requestTimeoutMs must be a number, got {value!r}") from None
+    if number <= 0:
+        raise GateError(BAD_CONFIG, f"requestTimeoutMs must be positive, got {number}")
+    return number / 1000.0
 
 
 def _spectrum_args(args: dict[str, Any]) -> dict[str, Any]:
@@ -373,6 +409,7 @@ def op_ping(args: dict[str, Any]) -> dict[str, Any]:
         api_key_env=str(args.get("apiKeyEnv") or jev.DEFAULT_API_KEY_ENV),
         model=args.get("model") if isinstance(args.get("model"), str) else None,
         base_url=args.get("baseUrl") if isinstance(args.get("baseUrl"), str) else None,
+        env_file=_env_file(args),
     )
     environment = jev.describe_environment(config)
     return {
@@ -433,7 +470,8 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
         api_key_env=str(args.get("apiKeyEnv") or jev.DEFAULT_API_KEY_ENV),
         model=args.get("model") if isinstance(args.get("model"), str) else None,
         base_url=args.get("baseUrl") if isinstance(args.get("baseUrl"), str) else None,
-        timeout_s=float(args.get("requestTimeoutMs", 60000)) / 1000.0,
+        timeout_s=_timeout_s(args),
+        env_file=_env_file(args),
     )
     environment = jev.describe_environment(config)
 
@@ -548,8 +586,8 @@ def op_shape(args: dict[str, Any]) -> dict[str, Any]:
 
     loaded = _load_spectrum(args)
     precision_ppm = _precision(args)
-    max_peaks = _int_arg(args, "maxPeaks", 20)
-    max_total = _int_arg(args, "maxCandidatesTotal", 40)
+    max_peaks = _setting_int(args, "maxPeaks", "max_peaks", 20)
+    max_total = _setting_int(args, "maxCandidatesTotal", "max_candidates_total", 40)
 
     found, warnings, truncation, adduct, evidence = _build_candidates(
         args, loaded, precision_ppm=precision_ppm, max_total=max_total
@@ -597,9 +635,9 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
 
     loaded = _load_spectrum(args)
     precision_ppm = _precision(args)
-    max_peaks = _int_arg(args, "maxPeaks", 20)
-    max_total = _int_arg(args, "maxCandidatesTotal", 40)
-    per_request = _int_arg(args, "maxCandidatesPerRequest", 10)
+    max_peaks = _setting_int(args, "maxPeaks", "max_peaks", 20)
+    max_total = _setting_int(args, "maxCandidatesTotal", "max_candidates_total", 40)
+    per_request = _setting_int(args, "maxCandidatesPerRequest", "max_candidates_per_request", 10)
 
     found, warnings, truncation, adduct, evidence = _build_candidates(
         args, loaded, precision_ppm=precision_ppm, max_total=max_total
@@ -609,7 +647,8 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
         api_key_env=str(args.get("apiKeyEnv") or jev.DEFAULT_API_KEY_ENV),
         model=args.get("model") if isinstance(args.get("model"), str) else None,
         base_url=args.get("baseUrl") if isinstance(args.get("baseUrl"), str) else None,
-        timeout_s=float(args.get("requestTimeoutMs", 60000)) / 1000.0,
+        timeout_s=_timeout_s(args),
+        env_file=_env_file(args),
     )
 
     root = _output_root(args)

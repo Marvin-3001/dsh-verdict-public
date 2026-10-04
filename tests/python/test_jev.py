@@ -12,8 +12,10 @@ covered by :class:`SdkPath`, which stubs the call instead of reaching the networ
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
+import os
 import pathlib
 import tempfile
 import unittest
@@ -467,6 +469,182 @@ class SdkPath(unittest.TestCase):
 
         self.assertEqual(len(called), 1)
         self.assertEqual(response.delivery, "http")
+
+
+@contextlib.contextmanager
+def without_backend_environment():
+    """Remove every variable this module reads, so a case sees only the file it wrote.
+
+    Without this a case would pass or fail depending on the machine's own environment — the
+    values are set in a running deployment — which is the kind of environment-dependent test
+    that teaches nothing when it fails.
+    """
+
+    names = [name for group in jev.ENV_SETTINGS.values() for name in group]
+    saved = {name: os.environ.pop(name) for name in names if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
+def settings_file(text: str) -> pathlib.Path:
+    """Write a temporary ``.env`` and return its path."""
+
+    directory = tempfile.mkdtemp()
+    path = pathlib.Path(directory) / ".env"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class SettingsFile(unittest.TestCase):
+    """The settings file names the backend, and every value says which layer supplied it.
+
+    This is the mechanism behind "switch backend by editing one file": a value the file names is
+    not forwarded from the deployment profile, and the resolution chain is the same for every
+    setting. The cases below pin both halves — the values, and the reported sources, because
+    "which layer won" is what a reader needs when a switch does not take effect.
+    """
+
+    def test_the_file_supplies_endpoint_model_deadline_and_key(self) -> None:
+        path = settings_file(
+            "SYSTEMONE_BASE_URL=http://127.0.0.1:8181\n"
+            "SYSTEMONE_MODEL=english\n"
+            "SYSTEMONE_TIMEOUT_MS=300000\n"
+            "SYSTEMONE_API_KEY=from-file\n"
+        )
+        with without_backend_environment():
+            config = jev.load_config(env_file=path)
+        self.assertEqual(config.base_url, "http://127.0.0.1:8181")
+        self.assertEqual(config.model, "english")
+        self.assertAlmostEqual(config.timeout_s, 300.0)
+        self.assertEqual(config.api_key, "from-file")
+        for source, variable in (
+            (config.base_url_source, "SYSTEMONE_BASE_URL"),
+            (config.model_source, "SYSTEMONE_MODEL"),
+            (config.timeout_source, "SYSTEMONE_TIMEOUT_MS"),
+            (config.key_source, "SYSTEMONE_API_KEY"),
+        ):
+            self.assertIn(variable, source)
+            self.assertIn(str(path), source)
+
+    def test_the_environment_wins_over_the_file(self) -> None:
+        path = settings_file("SYSTEMONE_MODEL=english\n")
+        with without_backend_environment(), mock.patch.dict(
+            os.environ, {"SYSTEMONE_MODEL": "multilingual"}
+        ):
+            config = jev.load_config(env_file=path)
+        self.assertEqual(config.model, "multilingual")
+        self.assertIn("environment variable SYSTEMONE_MODEL", config.model_source)
+
+    def test_a_parameter_wins_over_both(self) -> None:
+        path = settings_file("SYSTEMONE_MODEL=english\n")
+        with without_backend_environment(), mock.patch.dict(
+            os.environ, {"SYSTEMONE_MODEL": "multilingual"}
+        ):
+            config = jev.load_config(model="jev-1.13.0", env_file=path)
+        self.assertEqual(config.model, "jev-1.13.0")
+        self.assertEqual(config.model_source, "parameter")
+
+    def test_the_legacy_spelling_is_still_read(self) -> None:
+        path = settings_file(
+            "TYPESAFE_BASE_URL=https://api.typesafe.ai\nTYPESAFE_MODEL=jev-1.13.0\n"
+        )
+        with without_backend_environment():
+            config = jev.load_config(env_file=path)
+        self.assertEqual(config.model, "jev-1.13.0")
+        self.assertEqual(config.base_url, "https://api.typesafe.ai")
+        self.assertIn("TYPESAFE_MODEL", config.model_source)
+
+    def test_the_canonical_name_wins_over_the_legacy_alias_in_the_same_source(self) -> None:
+        path = settings_file("TYPESAFE_MODEL=old\nSYSTEMONE_MODEL=new\n")
+        with without_backend_environment():
+            config = jev.load_config(env_file=path)
+        self.assertEqual(config.model, "new")
+
+    def test_a_configured_key_variable_falls_back_to_its_alias(self) -> None:
+        """``apiKeyEnv: TYPESAFE_API_KEY`` must still find a file that uses the canonical name."""
+
+        path = settings_file("SYSTEMONE_API_KEY=canonical\n")
+        with without_backend_environment():
+            config = jev.load_config(api_key_env="TYPESAFE_API_KEY", env_file=path)
+        self.assertEqual(config.api_key, "canonical")
+        self.assertIn("SYSTEMONE_API_KEY", config.key_source)
+
+    def test_a_custom_key_variable_means_exactly_that_variable(self) -> None:
+        path = settings_file("SYSTEMONE_API_KEY=canonical\n")
+        with without_backend_environment():
+            config = jev.load_config(api_key_env="GATE_ONLY_THIS", env_file=path)
+        self.assertIsNone(config.api_key)
+        self.assertEqual(config.key_source, "unset")
+
+    def test_the_defaults_apply_when_the_file_names_nothing(self) -> None:
+        path = settings_file("# nothing here\n")
+        with without_backend_environment():
+            config = jev.load_config(env_file=path)
+        self.assertEqual(config.model, jev.DEFAULT_MODEL)
+        self.assertEqual(config.base_url, jev.DEFAULT_BASE_URL)
+        self.assertAlmostEqual(config.timeout_s, jev.DEFAULT_TIMEOUT_S)
+        self.assertEqual(config.model_source, "default")
+        self.assertEqual(config.base_url_source, "default")
+        self.assertEqual(config.timeout_source, "default")
+
+    def test_a_malformed_deadline_is_refused_not_ignored(self) -> None:
+        path = settings_file("SYSTEMONE_TIMEOUT_MS=soon\n")
+        with without_backend_environment(), self.assertRaises(GateError) as caught:
+            jev.load_config(env_file=path)
+        self.assertEqual(caught.exception.code, "BAD_CONFIG")
+        self.assertIn("SYSTEMONE_TIMEOUT_MS", caught.exception.message)
+
+    def test_a_deadline_in_the_file_is_read_as_milliseconds(self) -> None:
+        path = settings_file("SYSTEMONE_TIMEOUT_MS=250\n")
+        with without_backend_environment():
+            config = jev.load_config(env_file=path)
+        self.assertAlmostEqual(config.timeout_s, 0.25)
+
+
+class IntegerSettings(unittest.TestCase):
+    """`maxPeaks`, the candidate ceilings: same three layers, same refusal to guess."""
+
+    def test_the_file_supplies_the_value(self) -> None:
+        path = settings_file("SYSTEMONE_MAX_CANDIDATES_PER_REQUEST=3\n")
+        values, _ = jev.load_env_file(path)
+        with without_backend_environment():
+            number, source = jev.resolve_int(
+                "max_candidates_per_request", default=10, values=values, path=path
+            )
+        self.assertEqual(number, 3)
+        self.assertIn("SYSTEMONE_MAX_CANDIDATES_PER_REQUEST", source or "")
+
+    def test_a_parameter_wins(self) -> None:
+        path = settings_file("SYSTEMONE_MAX_PEAKS=5\n")
+        values, _ = jev.load_env_file(path)
+        with without_backend_environment():
+            number, source = jev.resolve_int(
+                "max_peaks", param=7, default=20, values=values, path=path
+            )
+        self.assertEqual(number, 7)
+        self.assertEqual(source, "parameter")
+
+    def test_the_default_applies_when_nothing_names_it(self) -> None:
+        with without_backend_environment():
+            number, source = jev.resolve_int("max_peaks", default=20)
+        self.assertEqual(number, 20)
+        self.assertIsNone(source)
+
+    def test_a_malformed_value_is_refused(self) -> None:
+        path = settings_file("SYSTEMONE_MAX_PEAKS=lots\n")
+        values, _ = jev.load_env_file(path)
+        with without_backend_environment(), self.assertRaises(GateError) as caught:
+            jev.resolve_int("max_peaks", default=20, values=values, path=path)
+        self.assertEqual(caught.exception.code, "BAD_CONFIG")
+        self.assertIn("not a whole number", caught.exception.message)
+
+    def test_a_non_positive_value_is_refused(self) -> None:
+        path = settings_file("SYSTEMONE_MAX_PEAKS=0\n")
+        values, _ = jev.load_env_file(path)
+        with without_backend_environment(), self.assertRaises(GateError):
+            jev.resolve_int("max_peaks", default=20, values=values, path=path)
 
 
 if __name__ == "__main__":

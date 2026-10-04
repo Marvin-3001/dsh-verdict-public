@@ -23,15 +23,18 @@
     - id: gate
       name: dsh-gate
       config:
-        # Name of the environment variable holding the TypeSafe API key. The key
-        # itself is never read from this file.
-        apiKeyEnv: TYPESAFE_API_KEY
-        # Model that answers the questions. Pin the versioned id (e.g. jev-1.13.0)
-        # once you have tuned any threshold against it: an alias moves with new
-        # releases, so answers behind it can change without a change on your side.
-        # The response's own `model` field is recorded in every archive either way.
-        model: jev-latest
-        # Bound on one Jev call. The API is stateless HTTP request/response, so a whole
+        # Name of the environment variable holding the API key. The key itself is never read
+        # from this file. `SYSTEMONE_API_KEY` is the canonical name; the legacy
+        # `TYPESAFE_API_KEY` is still read, so an existing `.env` keeps working either way.
+        apiKeyEnv: SYSTEMONE_API_KEY
+        # NOT set here on purpose: the model, the endpoint and the deadlines are meant to come
+        # from the settings file (`<plugin>/.env`), because that is what makes switching to
+        # another System One backend a one-file change. A key the settings file names is not
+        # forwarded from here, so a value below would only be the fallback for a deployment with
+        # no such file — then the plugin's own defaults apply (model `jev-latest`, 60 s).
+        # See README.md "切换判定后端".
+        #
+        # Bound on one judgement. The API is stateless HTTP request/response, so a whole
         # judgement fits inside this.
         requestTimeoutMs: 60000
         # Candidates packed into one request. Each candidate becomes one question,

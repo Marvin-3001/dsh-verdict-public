@@ -24,13 +24,18 @@ will look for it there.
 
 Configure with environment variables:
 
-    TYPESAFE_API_KEY   the API key                                (required)
+    SYSTEMONE_API_KEY  the API key (legacy alias TYPESAFE_API_KEY)  (required)
     DSH_GATE_SAMPLE    a peak CSV or mzML to judge                (required)
     DSH_GATE_RT        retention time in minutes, for mzML
     DSH_GATE_PRECISION mass accuracy in ppm                       (default 3)
     DSH_GATE_OUT       output directory (default <plugin>/scratch/acceptance)
     DSH_GATE_SWEEP     comma-separated ppm values for the sweep   (default 1,3,10,30,50)
     DSH_GATE_MODEL     model override
+
+Which backend answers also comes from the environment or from the ``.env`` beside
+``package.json`` (``SYSTEMONE_BASE_URL`` / ``SYSTEMONE_MODEL``, legacy ``TYPESAFE_*``), so this
+harness runs against whichever backend that file names. Run ``gate_check`` first when a run
+behaves oddly: it reports which layer supplied each value.
 """
 
 from __future__ import annotations

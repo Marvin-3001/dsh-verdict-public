@@ -20,7 +20,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { apply, name as pluginName, inject } from '../../lib/index.js'
+import { apply, name as pluginName, inject, resolveConfig } from '../../lib/index.js'
 import { GateBridge } from '../../lib/bridge.js'
 import {
   CHECK_TOOL_NAME, JUDGE_TOOL_NAME, PREPARE_TOOL_NAME, READ_TOOL_NAME, buildTools,
@@ -148,8 +148,19 @@ function makeConfig(overrides = {}) {
     maxCandidatesTotal: 40,
     requestTimeoutMs: 1000,
     graceMs: 100,
+    // Point composition at a file that does not exist, so a test never reads (or is influenced
+    // by) the developer's own `.env`: a suite whose result depends on a local file teaches
+    // nothing when it fails.
+    envFile: join(tmpdir(), 'dsh-gate-test-no-settings-file', '.env'),
     ...overrides,
   }
+}
+
+/** Write a settings file and return its path. */
+function writeSettingsFile(directory, text) {
+  const path = join(directory, '.env')
+  writeFileSync(path, text, 'utf-8')
+  return path
 }
 
 // --------------------------------------------------------------------------- //
@@ -633,6 +644,143 @@ test('a tool call is what starts the worker', async () => {
   assert.equal(specs.length, 1, 'exactly one interpreter was started')
   assert.deepEqual(specs[0].argv.slice(1), ['-u', '-m', 'gate_bridge'])
   assert.match(String(specs[0].cwd), /python$/)
+})
+
+// --------------------------------------------------------------------------- //
+// The settings file decides the backend
+// --------------------------------------------------------------------------- //
+
+test('a value named in the settings file is not forwarded, so the file outranks the profile', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const envFile = writeSettingsFile(
+    directory,
+    'SYSTEMONE_BASE_URL=http://127.0.0.1:8181\n'
+    + 'SYSTEMONE_MODEL=english\n'
+    + 'SYSTEMONE_MAX_CANDIDATES_PER_REQUEST=3\n',
+  )
+  const resolved = resolveConfig({ ...makeConfig(), envFile })
+  // Not forwarded: the worker resolves these from the same file, and an argument it received
+  // would outrank the file. This is the whole mechanism behind a one-file backend switch.
+  assert.equal(resolved.model, undefined)
+  assert.equal(resolved.maxCandidatesPerRequest, undefined)
+  assert.match(resolved.sources.model, /SYSTEMONE_MODEL/)
+  assert.match(resolved.sources.max_candidates_per_request, /SYSTEMONE_MAX_CANDIDATES_PER_REQUEST/)
+  rmSync(directory, { recursive: true, force: true })
+})
+
+test('a profile value still applies when the settings file is silent about that key', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const envFile = writeSettingsFile(directory, 'SYSTEMONE_MODEL=english\n')
+  const resolved = resolveConfig({ ...makeConfig(), envFile })
+  assert.equal(resolved.model, undefined, 'the file names the model')
+  assert.equal(resolved.maxPeaks, 20, 'the file is silent, so the profile value survives')
+  assert.equal(resolved.maxCandidatesPerRequest, 10)
+  assert.equal(resolved.sources.max_peaks, '20 (the deployment profile)')
+  rmSync(directory, { recursive: true, force: true })
+})
+
+test('the legacy TYPESAFE_ spelling in the settings file is still honoured', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const envFile = writeSettingsFile(directory, 'TYPESAFE_MODEL=english\n')
+  const resolved = resolveConfig({ ...makeConfig(), envFile })
+  assert.equal(resolved.model, undefined)
+  assert.match(resolved.sources.model, /TYPESAFE_MODEL/)
+  rmSync(directory, { recursive: true, force: true })
+})
+
+test('a per-call deadline from the settings file raises the run deadline to cover it', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const envFile = writeSettingsFile(directory, 'SYSTEMONE_TIMEOUT_MS=300000\n')
+  const resolved = resolveConfig({ ...makeConfig(), envFile })
+  assert.equal(resolved.pythonTimeoutMs, undefined, 'the worker resolves the per-call deadline')
+  assert.equal(resolved.requestTimeoutMs, 300000, 'the bridge must not kill a legitimate wait')
+  assert.match(resolved.sources.run_timeout_ms, /raised/)
+  rmSync(directory, { recursive: true, force: true })
+})
+
+test('an explicit run deadline in the settings file is used as written', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const envFile = writeSettingsFile(
+    directory,
+    'SYSTEMONE_TIMEOUT_MS=300000\nSYSTEMONE_RUN_TIMEOUT_MS=1800000\n',
+  )
+  const resolved = resolveConfig({ ...makeConfig(), envFile })
+  assert.equal(resolved.requestTimeoutMs, 1800000)
+  assert.match(resolved.sources.run_timeout_ms, /SYSTEMONE_RUN_TIMEOUT_MS/)
+  rmSync(directory, { recursive: true, force: true })
+})
+
+test('a settings file naming no deadline keeps the profile deadline for both sides', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const envFile = writeSettingsFile(directory, 'SYSTEMONE_MODEL=english\n')
+  const resolved = resolveConfig({ ...makeConfig(), envFile })
+  assert.equal(resolved.requestTimeoutMs, 1000)
+  assert.equal(resolved.pythonTimeoutMs, 1000)
+  rmSync(directory, { recursive: true, force: true })
+})
+
+test('the settings file is validated by whichever side consumes the value', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  // The worker consumes the peak count, so a typo there is its refusal to make — thrown by the
+  // call that needs it, not at composition. That keeps `gate_check` (which never reads this
+  // key) available to report everything else while the typo is being corrected.
+  const envFile = writeSettingsFile(directory, 'SYSTEMONE_MAX_PEAKS=lots\n')
+  assert.equal(resolveConfig({ ...makeConfig(), envFile }).maxPeaks, undefined)
+
+  // The run deadline is consumed *here*, so its typo is refused here: nothing else could.
+  const badRun = writeSettingsFile(directory, 'SYSTEMONE_RUN_TIMEOUT_MS=lots\n')
+  assert.throws(
+    () => resolveConfig({ ...makeConfig(), envFile: badRun }),
+    /SYSTEMONE_RUN_TIMEOUT_MS holds 'lots'/,
+  )
+  rmSync(directory, { recursive: true, force: true })
+})
+
+test('the worker payload omits every key the settings file owns', async () => {
+  const bridge = makeFakeBridge()
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  try {
+    const peakCsv = writePeakCsv(directory)
+    const envFile = writeSettingsFile(
+      directory,
+      'SYSTEMONE_MODEL=english\nSYSTEMONE_MAX_PEAKS=5\n',
+    )
+    const resolved = resolveConfig({ ...makeConfig(), envFile })
+    const tools = buildTools(bridge, resolved, undefined)
+    const judge = tools.find((tool) => tool.name === JUDGE_TOOL_NAME)
+    await judge.execute(
+      { source: peakCsv, hitTable: peakCsv, outputDir: directory },
+      { agent: { session: { header: { cwd: directory } } } },
+    )
+    const call = bridge.calls.find((entry) => entry.op === 'runGate')
+    assert.ok(call, 'runGate was not called')
+    assert.equal(Object.hasOwn(call.args, 'model'), false, 'the file owns the model')
+    assert.equal(Object.hasOwn(call.args, 'maxPeaks'), false, 'the file owns the peak count')
+    assert.equal(call.args.maxCandidatesTotal, 40, 'the file is silent, so the profile applies')
+    assert.equal(call.args.envFile, envFile, 'both sides must read the same file')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('an explicit tool argument still overrides the settings file', async () => {
+  const bridge = makeFakeBridge()
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  try {
+    const peakCsv = writePeakCsv(directory)
+    const envFile = writeSettingsFile(directory, 'SYSTEMONE_MODEL=english\n')
+    const resolved = resolveConfig({ ...makeConfig(), envFile })
+    const tools = buildTools(bridge, resolved, undefined)
+    const judge = tools.find((tool) => tool.name === JUDGE_TOOL_NAME)
+    await judge.execute(
+      { source: peakCsv, hitTable: peakCsv, model: 'jev-1.13.0', outputDir: directory },
+      { agent: { session: { header: { cwd: directory } } } },
+    )
+    const call = bridge.calls.find((entry) => entry.op === 'runGate')
+    assert.equal(call.args.model, 'jev-1.13.0', 'a per-call argument is the highest layer')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 // The boundary test that drives the real Python worker over its stdin/stdout protocol is

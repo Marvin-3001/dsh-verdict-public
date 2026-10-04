@@ -108,12 +108,20 @@ $env:TYPESAFE_API_KEY = "<key>"
 Copy-Item .env.example .env
 ```
 
-按 `.env.example` 的说明填写。查找顺序是**进程环境变量优先，其次 `.env`**。
+按 `.env.example` 的说明填写。查找顺序（两侧一致，从高到低）：
 
-可选覆盖：`TYPESAFE_MODEL` 固定模型版本，`TYPESAFE_BASE_URL` 指向代理或自建网关。
+**工具参数 > 进程环境变量 > `.env` > profile 的配置 / 插件内编译默认值**
+
+其中 `.env` 里出现的键**不会被 profile 的值盖住**——这正是"改一个文件就换后端"的依据。
+`SYSTEMONE_*` 是正式键名；旧写法 `TYPESAFE_MODEL` / `TYPESAFE_BASE_URL` / `TYPESAFE_API_KEY`
+仍然会被读取，不必立刻改。
 
 配置完成后运行 `gate_check`。它只报告，不修改任何设置；没有 key 时会说明只有 `gate_judge`
-会失败，其余三个工具照常工作。
+会失败，其余三个工具照常工作。报告里的 `model_source` / `base_url_source` / `api_key_source`
+三个字段会写明每个值是**从哪一层**来的——切换后先看这三个字段，不要只看自己设没设。
+
+**切换判定后端（托管 Jev ↔ 自建 Jev 兼容服务）**：见下文
+[切换判定后端](#切换判定后端托管-jev--自建-system-one-服务)。
 
 ### 4. 在 profile 里配置本机路径
 
@@ -132,13 +140,14 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 | 键 | 默认 | 说明 |
 |---|---|---|
 | `pythonPath` | 本仓库下的 `.venv`，找不到则退回 PATH 上的 `python` | 装有 SDK 的解释器；**显式给出且路径不存在时装配期直接报错**。自动探测只认本仓库下的 `.venv`（Windows 取 `Scripts/python.exe`，其他平台取 `bin/python3` 或 `bin/python`），都没有才退回 PATH，并记一条诊断日志 |
-| `apiKeyEnv` | `TYPESAFE_API_KEY` | 环境变量**名**，不是 key 本身 |
-| `model` | `jev-latest` | 固定版本 ID 更稳定，见"已知限制" |
+| `apiKeyEnv` | `SYSTEMONE_API_KEY` | 环境变量**名**，不是 key 本身。它的旧写法 `TYPESAFE_API_KEY` 仍是回退名 |
+| `envFile` | 本仓库下的 `.env` | 要读的设置文件路径。只在想用非默认文件时设置 |
+| `model` | 未设 | 固定版本 ID 更稳定，见"已知限制"。**设置文件里写了 `SYSTEMONE_MODEL` 时此项不再生效**（文件优先） |
 | `precisionPpm` | 未设 | 该部署的质量精度。**未设时枚举源拒绝运行** |
-| `requestTimeoutMs` | `60000` | 单次 Jev 调用上限，毫秒 |
-| `maxPeaks` | `20` | state 中的峰数上限 |
-| `maxCandidatesPerRequest` | `10` | 单次请求打包的候选数 |
-| `maxCandidatesTotal` | `40` | 候选集总上限，超出即截断并在报告中写明 |
+| `requestTimeoutMs` | `60000` | 整次判定的上限，毫秒；设置文件里的 `SYSTEMONE_RUN_TIMEOUT_MS` 优先 |
+| `maxPeaks` | `20` | state 中的峰数上限；设置文件里的 `SYSTEMONE_MAX_PEAKS` 优先 |
+| `maxCandidatesPerRequest` | `10` | 单次请求打包的候选数；设置文件里的 `SYSTEMONE_MAX_CANDIDATES_PER_REQUEST` 优先 |
+| `maxCandidatesTotal` | `40` | 候选集总上限，超出即截断并在报告中写明；设置文件里的 `SYSTEMONE_MAX_CANDIDATES_TOTAL` 优先 |
 | `outputDir` | 调用会话工作区的 `output/dsh-gate`；调用不属于任何会话时不发送该键 | 产物根目录（本插件自己的那一层） |
 | `graceMs` | `5000` | worker 进程树终止宽限，毫秒 |
 | `autoTuneEnv` | `false` | 仅声明意图，未实现：插件不修改你的环境 |
@@ -146,6 +155,48 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 **`precisionPpm` 是前提条件，不是调优项。** 单位分辨率数据（m/z 200 处约 ±0.5 Da）无法约束元素
 组成，枚举会产出一个看似完整、实则无意义的候选集，因此插件在未设置该值时拒绝枚举，而不是给出
 虚假的完整性。
+
+## 切换判定后端（托管 Jev ↔ 自建 System One 服务）
+
+本插件只要求后端说 **`POST /v1/systemone`** 这条协议（根级 `model`/`answers`/`usage`，每条
+answer 带 `type` 与 `choice`/`noul`/`score`）。托管 Jev 与自建的
+[laya](https://github.com/NandhaKishorM/laya) `laya-serve` 都满足它，因此换后端**只需要换一个
+文件**：
+
+```powershell
+# dsh-gate/.env.jev  —— 托管
+#   SYSTEMONE_BASE_URL=https://api.typesafe.ai
+#   SYSTEMONE_MODEL=jev-latest
+#   SYSTEMONE_API_KEY=<托管 key>
+#   SYSTEMONE_TIMEOUT_MS=60000
+#   SYSTEMONE_RUN_TIMEOUT_MS=600000
+#   SYSTEMONE_MAX_CANDIDATES_PER_REQUEST=10
+# dsh-gate/.env.laya —— 自建（示例端口 8181）
+#   SYSTEMONE_BASE_URL=http://127.0.0.1:8181
+#   SYSTEMONE_MODEL=english
+#   SYSTEMONE_API_KEY=<与该服务启动时的 LAYA_API_KEY 逐字一致>
+#   SYSTEMONE_TIMEOUT_MS=300000
+#   SYSTEMONE_RUN_TIMEOUT_MS=1800000
+#   SYSTEMONE_MAX_CANDIDATES_PER_REQUEST=3
+
+Copy-Item .env.laya .env      # 切到自建
+Copy-Item .env.jev  .env      # 切回托管
+```
+
+`.env` 与所有 `.env.*` 都在 `.gitignore` 里，所以两份文件都不会进版本库，切换也不会在
+`git status` 里留下任何痕迹。**profile 一行都不用改**（设置文件优先于 profile）。
+
+改完 `.env` 后：`base_url` / `model` / key 三项在**下一次工具调用**就生效（worker 每次调用现起），
+只有 `SYSTEMONE_RUN_TIMEOUT_MS` 这类 Node 侧的上限要**重启 DSH** 才生效。
+
+自建后端第一次接入前，按顺序验三件事，**不要只看"我设了变量"**：
+
+1. `gate_check` —— `base_url` / `model` 已翻转，且 `model_source` / `base_url_source` 指到你期待的层；
+2. `gate_prepare <样本>` —— 不联网，确认问题数与候选数合预期（每候选 3 个问题，加上 2 个全局问题）；
+3. `gate_judge <样本>` —— 档案 `result.json` 里的 `model` 是**后端自报**的名字；同时该后端自己的
+   日志里出现一条 `POST /v1/systemone`。
+
+
 
 ## 支持哪些输入
 
@@ -293,6 +344,18 @@ gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
   过紧会静默丢掉真解。需要收窄可修改 `chemistry.DEFAULT_BOUNDS`。
 - **模型别名会漂移。** `jev-latest` 随新版本移动，同一批数据在不同时间可能得到不同判定；按某个
   版本调过阈值后应固定版本 ID。每次响应的 `model` 字段都会写入档案。
+- **换后端会让同一批数据得到不同判定，这是预期。** 后端不同 = 模型不同、上下文窗口不同、
+  `confidence` 的定义也不同（托管 Jev 是 `(n·p_max−1)/(n−1)`，自建 laya 是 1−归一化熵）。
+  档案里记的 `model` 是**后端自报**的名字，跨后端的 `confidence` 不可比，两个后端上拟合的阈值
+  不能互相搬用。
+- **`state` 可能被后端截断，而本插件目前不会提示。** 托管 Jev 的窗口远大于本插件的 30000 token
+  预算；自建后端常见窗口只有 512 或 1024 token，超出部分会被它**裁掉**，它会在自己的 `usage`
+  里如实报出 `truncated` / `state_tokens_dropped`，但本插件**不读这两个字段**，所以报告不会提。
+  接到窗口较小的后端时，请自行把 `SYSTEMONE_MAX_PEAKS` / `SYSTEMONE_MAX_CANDIDATES_TOTAL` 调小，
+  或直接查该后端的日志与响应确认有无截断。
+- **单次请求的问题数有上限（自建后端常见 64）。** 每个候选 3 个问题、另加 2 个全局问题，所以
+  `SYSTEMONE_MAX_CANDIDATES_PER_REQUEST` 超过 20 就可能被后端以 413 拒绝；超时也要相应放宽，
+  因为自建后端在 CPU 上单问常达秒级。
 
 ## 参与开发
 
@@ -304,5 +367,6 @@ gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
 - 不要提交 `.env`、API key 或任何判定档案：档案包含实测谱图与候选名称。`.gitignore` 已排除
   `.env`、`.venv/`、`node_modules/`、`scratch/`。
 - 本插件不包含任何 NIST 文件或由库导出的数据；候选来自使用者在自己的环境中生成的候选表。
-- 判定会把样品派生文本（谱摘要、候选名称与分子式）发往 TypeSafe API。是否允许取决于使用者的
-  数据合规要求。
+- 判定会把样品派生文本（谱摘要、候选名称与分子式）发往**当前配置的判定后端**：默认是托管的
+  TypeSafe API，也可以指向自建的 System One 服务（见"切换判定后端"）。数据是否允许外发取决于
+  使用者的合规要求——指向本机服务时，数据不出本机。
