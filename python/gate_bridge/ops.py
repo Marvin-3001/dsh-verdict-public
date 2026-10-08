@@ -224,6 +224,7 @@ def _build_candidates(
     dict[str, object] | None,
     str,
     dict[str, dict[str, object]],
+    shaping.EvidenceAnchor,
 ]:
     """Build the closed candidate set from whichever sources were given.
 
@@ -363,6 +364,7 @@ def _build_candidates(
     #     `evidence_availability` marks isotope not_available for MS2.
     observed: dict[str, float] | None = None
     m0_note = ""
+    isotope_peak: tuple[float, float] | None = None
     if evidence["isotope"]["status"] == "available" and precursor_for_evidence is not None:
         # The same predicate that decided availability, so the state cannot claim a reading is
         # available while none was taken - and the measurement window is the one that predicate
@@ -374,6 +376,13 @@ def _build_candidates(
         if usable:
             observed = candidates_module.observed_isotope_from_peaks(
                 loaded.peaks, precursor_for_evidence, tolerance_da=tolerance
+            )
+            # The anchor travels with the reading. The state declares what the reading rests on
+            # and whether that peak survived the strongest-N reduction; recovering it later by
+            # re-matching m/z values would be a second version of the rule above, and the two
+            # would eventually disagree.
+            isotope_peak = spectrum.strongest_peak_near(
+                loaded.peaks, precursor_for_evidence, tolerance
             )
             m0_note = (
                 f"anchored on the precursor ion at m/z {precursor_for_evidence:.4f}, which is "
@@ -399,7 +408,16 @@ def _build_candidates(
             "question is asked, so the judgement rests on the other evidence alone."
         )
 
-    return merged, warnings, truncation, adduct, evidence
+    return (
+        merged,
+        warnings,
+        truncation,
+        adduct,
+        evidence,
+        shaping.EvidenceAnchor(
+            precursor_mz=precursor_for_evidence, isotope_peak=isotope_peak
+        ),
+    )
 
 
 def op_ping(args: dict[str, Any]) -> dict[str, Any]:
@@ -589,7 +607,7 @@ def op_shape(args: dict[str, Any]) -> dict[str, Any]:
     max_peaks = _setting_int(args, "maxPeaks", "max_peaks", 20)
     max_total = _setting_int(args, "maxCandidatesTotal", "max_candidates_total", 40)
 
-    found, warnings, truncation, adduct, evidence = _build_candidates(
+    found, warnings, truncation, adduct, evidence, anchor = _build_candidates(
         args, loaded, precision_ppm=precision_ppm, max_total=max_total
     )
 
@@ -602,6 +620,7 @@ def op_shape(args: dict[str, Any]) -> dict[str, Any]:
         max_peaks=max_peaks,
         truncation=truncation,
         notes=loaded.warnings,
+        anchor=anchor,
     )
     budget = request.budget()
 
@@ -639,7 +658,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
     max_total = _setting_int(args, "maxCandidatesTotal", "max_candidates_total", 40)
     per_request = _setting_int(args, "maxCandidatesPerRequest", "max_candidates_per_request", 10)
 
-    found, warnings, truncation, adduct, evidence = _build_candidates(
+    found, warnings, truncation, adduct, evidence, anchor = _build_candidates(
         args, loaded, precision_ppm=precision_ppm, max_total=max_total
     )
 
@@ -694,6 +713,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
             max_peaks=max_peaks,
             truncation=truncation,
             notes=loaded.warnings,
+            anchor=anchor,
         )
         if root is not None:
             paths = _paths(root, slice_run_id(run_id, index))
@@ -741,7 +761,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
                     "judgement rather than of the data"
                 )
 
-        per_slice = _collect_per_slice(answered, loaded, precision_ppm, max_peaks, evidence)
+        per_slice = _collect_per_slice(answered, loaded, precision_ppm, max_peaks, evidence, anchor)
         verdicts = [verdict for group in per_slice for verdict in group]
         result = judging.GateResult(
             verdicts=judging.order_verdicts(verdicts),
@@ -823,6 +843,7 @@ def _collect_per_slice(
     precision_ppm: float | None,
     max_peaks: int,
     evidence: dict[str, dict[str, object]],
+    anchor: shaping.EvidenceAnchor,
 ) -> list[list[judging.CandidateVerdict]]:
     """Collect each slice's verdicts against the slice's own question mapping.
 
@@ -831,11 +852,12 @@ def _collect_per_slice(
     candidates. Pairing by position (`zip(slices, responses)`) is only correct while a failure
     discards the whole run, and silently wrong the moment that changes.
 
-    The request is rebuilt only to recover the question-id to candidate-id mapping, which has to
-    match the mapping that produced the response. The spectrum facts are still built from the same
-    evidence map so the rebuilt request is byte-identical to the one that was sent - a mapping
-    derived from a *different* request shape would be a silent way for a verdict to be attributed
-    to the wrong candidate.
+    The request is rebuilt **only to recover the question-id to candidate-id mapping**, and
+    nothing else about it is read. The spectrum facts and the evidence anchor are passed in for
+    the same reason they were given to the sent request - so the mapping comes from the same state
+    shape rather than from a lookalike. This is deliberately *not* a claim that the two requests
+    are byte-identical: the rebuilt one carries no truncation record, no notes and no adduct
+    hypotheses, none of which the mapping depends on.
     """
 
     groups: list[list[judging.CandidateVerdict]] = []
@@ -847,6 +869,7 @@ def _collect_per_slice(
             precision_ppm=precision_ppm,
             adduct_hypotheses=[],
             max_peaks=max_peaks,
+            anchor=anchor,
         )
         collected = judging.collect(
             response,

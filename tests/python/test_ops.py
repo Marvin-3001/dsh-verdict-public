@@ -221,7 +221,9 @@ class SlicePairing(unittest.TestCase):
                 )
                 answered.append((group, response))
 
-            per_slice = ops._collect_per_slice(answered, loaded, 3.0, 20, evidence)
+            per_slice = ops._collect_per_slice(
+                answered, loaded, 3.0, 20, evidence, shaping.EvidenceAnchor(precursor_mz=79.0548)
+            )
             self.assertEqual(
                 [[verdict.candidate_id for verdict in group] for group in per_slice],
                 [[candidate.candidate_id for candidate in group] for group in slices[1:]],

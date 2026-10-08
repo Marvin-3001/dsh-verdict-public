@@ -36,6 +36,31 @@ _CSV_HEADER_RE = re.compile(r"^\s*mz\s*,\s*(intensity|abundance|i)\s*$", re.IGNO
 _MZML_OPEN_RE = re.compile(rb"<\?xml|<mzml|<\s*mzml", re.IGNORECASE)
 
 
+def strongest_peak_near(
+    peaks: list[tuple[float, float]], target_mz: float, tolerance_da: float
+) -> tuple[float, float] | None:
+    """The tallest peak within ``tolerance_da`` of ``target_mz``, or ``None``.
+
+    This is the **single** rule for "where is the peak this evidence is anchored on". It is
+    a module-level function rather than a method so that the two places that need the answer
+    can share one implementation: the measurement itself, and the state's declaration of what
+    that measurement rests on. Two copies of the rule would eventually disagree, and the
+    symptom would be a state that cites an anchor its own peak list cannot produce.
+
+    The returned tuple is the element of ``peaks`` itself, so a caller can ask whether the
+    anchor survived a reduction by identity rather than by re-matching m/z values.
+    """
+
+    nearby = [
+        (mz, intensity)
+        for mz, intensity in peaks
+        if abs(mz - target_mz) <= tolerance_da
+    ]
+    if not nearby:
+        return None
+    return max(nearby, key=lambda peak: peak[1])
+
+
 @dataclass
 class Spectrum:
     """One selected spectrum, plus the facts a reader needs to interpret it."""
@@ -100,30 +125,20 @@ class Spectrum:
         base = max((intensity for _mz, intensity in self.peaks), default=0.0)
         if base <= 0:
             return 0.0
-        nearby = [
-            intensity
-            for mz, intensity in self.peaks
-            if abs(mz - target_mz) <= self.PEAK_MATCH_TOLERANCE
-        ]
-        return (max(nearby) / base) if nearby else 0.0
+        anchor = strongest_peak_near(self.peaks, target_mz, self.PEAK_MATCH_TOLERANCE)
+        return (anchor[1] / base) if anchor is not None else 0.0
 
     def anchor_is_usable(
         self, target_mz: float, *, tolerance_da: float | None = None
     ) -> tuple[bool, float]:
         """Whether ``target_mz`` can serve as the M+0 anchor, and the share that decided it."""
 
-        if tolerance_da is not None:
-            base = max((intensity for _mz, intensity in self.peaks), default=0.0)
-            if base <= 0:
-                return False, 0.0
-            nearby = [
-                intensity
-                for mz, intensity in self.peaks
-                if abs(mz - target_mz) <= tolerance_da
-            ]
-            share = (max(nearby) / base) if nearby else 0.0
-        else:
-            share = self.anchor_share(target_mz)
+        base = max((intensity for _mz, intensity in self.peaks), default=0.0)
+        if base <= 0:
+            return False, 0.0
+        tolerance = self.PEAK_MATCH_TOLERANCE if tolerance_da is None else tolerance_da
+        anchor = strongest_peak_near(self.peaks, target_mz, tolerance)
+        share = (anchor[1] / base) if anchor is not None else 0.0
         return share >= self.MIN_ANCHOR_SHARE, share
 
     def evidence_availability(

@@ -1,0 +1,493 @@
+"""Tests for the boundary discipline: the declaration in the state, and the checker over it.
+
+Two halves, and they are useless apart. The **declaration** is what the state says about what
+each reading rests on; the **checker** is what reads it back and decides. Without the checker the
+declaration is a convention nothing enforces; without the declaration the checker's most
+important rule could only ever answer "unable to verify".
+
+The negative cases here are **mutations of a state the real code produced**, not hand-written
+JSON. A fixture written by hand drifts from the format it imitates, and then the rule it was
+meant to exercise passes for the wrong reason.
+"""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+import pathlib
+import tempfile
+import unittest
+from unittest import mock
+
+from gate_core import boundary, candidates, chemistry, shaping
+from gate_core import spectrum as spectrum_module
+
+#: Enough peaks, all above the anchor's height, that a 20-peak reduction cannot contain the
+#: anchor. The anchor is 2% of the base peak, which is well above the 1% floor that makes the
+#: isotope reading available - so this is the case where the evidence exists and the quoted
+#: peak list does not show it.
+DENSE_PEAKS = 25
+
+
+def make_candidates(precursor: float) -> list[candidates.Candidate]:
+    found = candidates.enumerate_candidates(precursor, 3.0, adducts=["[M+H]+"])
+    observed = {"m_plus_1": 0.02, "m_plus_2": 0.09}
+    for candidate in found:
+        candidate.isotope_observed = observed
+    return found
+
+
+def dense_scan(precursor: float) -> spectrum_module.Spectrum:
+    """A spectrum whose isotope anchor cannot survive a 20-peak reduction."""
+
+    mz = [100.0]
+    intensity = [1000.0]
+    for index in range(DENSE_PEAKS):
+        mz.append(50.0 + index)
+        intensity.append(500.0 - index)
+    mz.append(precursor)
+    intensity.append(20.0)
+    return spectrum_module.Spectrum(
+        mz=mz, intensity=intensity, precursor_mz=precursor, ms_level=1
+    )
+
+
+def dense_request(precursor: float, max_peaks: int = 20) -> shaping.ShapedRequest:
+    scan = dense_scan(precursor)
+    evidence = scan.evidence_availability(precision_ppm=3.0, precursor_mz=precursor)
+    anchor = spectrum_module.strongest_peak_near(
+        scan.peaks, precursor, spectrum_module.Spectrum.PEAK_MATCH_TOLERANCE
+    )
+    return shaping.build_request(
+        peaks=scan.peaks,
+        candidates=make_candidates(precursor),
+        spectrum_facts=scan.facts(evidence),
+        precision_ppm=3.0,
+        max_peaks=max_peaks,
+        anchor=shaping.EvidenceAnchor(precursor_mz=precursor, isotope_peak=anchor),
+    )
+
+
+def precursor_of_c5h2cl3n() -> float:
+    return chemistry.monoisotopic_mass("C5H2Cl3N") + chemistry.PROTON_MASS
+
+
+def dependency_block(request: shaping.ShapedRequest) -> dict:
+    return request.state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]
+
+
+class Declaration(unittest.TestCase):
+    """What the state says about what its readings rest on."""
+
+    def test_every_available_axis_declares_what_it_measured_from(self) -> None:
+        request = dense_request(precursor_of_c5h2cl3n())
+        block = dependency_block(request)
+        available = {
+            kind
+            for kind, entry in request.state["spectrum"]["evidence_available"].items()
+            if entry["status"] == "available"
+        }
+        self.assertTrue(available)
+        for kind in available:
+            self.assertIn(kind, block)
+            self.assertIsInstance(block[kind]["raw_ref"], str)
+            self.assertTrue(block[kind]["raw_ref"].strip())
+
+    def test_an_axis_that_is_not_available_mirrors_its_status(self) -> None:
+        request = dense_request(precursor_of_c5h2cl3n())
+        block = dependency_block(request)
+        for kind, entry in request.state["spectrum"]["evidence_available"].items():
+            if entry["status"] != "available":
+                self.assertEqual(block[kind], {"status": entry["status"]})
+
+    def test_the_mass_axis_names_the_precursor_it_was_computed_against(self) -> None:
+        precursor = precursor_of_c5h2cl3n()
+        request = dense_request(precursor)
+        mass = dependency_block(request)["mass"]
+        self.assertIn(f"{precursor:.4f}", mass["raw_ref"])
+        self.assertTrue(mass["in_reduced_view"])
+
+    def test_a_peak_csv_with_no_recorded_precursor_needs_no_caveat(self) -> None:
+        """The ordinary path: the caller supplies precursorMz and the file records none.
+
+        A caveat here would land on most runs, and a warning that fires on the ordinary case is
+        one nobody reads - the same reasoning that made R1 skip a field whose axis is unavailable.
+        """
+
+        mass = self.build_with_precursor(None)["mass"]
+        self.assertTrue(mass["in_reduced_view"])
+        self.assertNotIn("caveat", mass)
+
+    def test_a_precursor_that_contradicts_the_recorded_one_is_declared(self) -> None:
+        precursor = precursor_of_c5h2cl3n()
+        mass = self.build_with_precursor(precursor + 0.5)["mass"]
+        self.assertFalse(mass["in_reduced_view"])
+        self.assertIn("caveat", mass)
+        self.assertIn(f"{precursor:.4f}", mass["caveat"])
+
+    def build_with_precursor(self, recorded: float | None) -> dict:
+        """A state whose spectrum records ``recorded`` while the evidence used another m/z."""
+
+        precursor = precursor_of_c5h2cl3n()
+        scan = dense_scan(precursor)
+        scan.precursor_mz = recorded
+        evidence = scan.evidence_availability(precision_ppm=3.0, precursor_mz=precursor)
+        anchor = spectrum_module.strongest_peak_near(
+            scan.peaks, precursor, spectrum_module.Spectrum.PEAK_MATCH_TOLERANCE
+        )
+        state = shaping.build_state(
+            peaks=scan.peaks,
+            max_peaks=20,
+            spectrum_facts=scan.facts(evidence),
+            precision_ppm=3.0,
+            adduct_hypotheses=["[M+H]+"],
+            candidate_list=make_candidates(precursor),
+            anchor=shaping.EvidenceAnchor(precursor_mz=precursor, isotope_peak=anchor),
+        )
+        return state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]
+
+    def test_the_isotope_axis_admits_the_anchor_was_not_shown(self) -> None:
+        """The defect this whole change exists for: the reading is cited, the peak is not."""
+
+        precursor = precursor_of_c5h2cl3n()
+        request = dense_request(precursor)
+        isotope = dependency_block(request)["isotope"]
+        self.assertFalse(isotope["in_reduced_view"])
+        self.assertIn("caveat", isotope)
+        self.assertIn(f"{precursor:.4f}", isotope["caveat"])
+        self.assertAlmostEqual(isotope["anchor_intensity_percent"], 2.0, places=3)
+
+    def test_an_anchor_that_survives_the_reduction_needs_no_caveat(self) -> None:
+        precursor = precursor_of_c5h2cl3n()
+        request = dense_request(precursor, max_peaks=60)
+        isotope = dependency_block(request)["isotope"]
+        self.assertTrue(isotope["in_reduced_view"])
+        self.assertNotIn("caveat", isotope)
+
+    def test_an_available_axis_with_no_anchor_is_not_silently_omitted(self) -> None:
+        """A missing declaration and an unmeasurable axis must not look the same."""
+
+        precursor = precursor_of_c5h2cl3n()
+        scan = dense_scan(precursor)
+        evidence = scan.evidence_availability(precision_ppm=3.0, precursor_mz=precursor)
+        state = shaping.build_state(
+            peaks=scan.peaks,
+            max_peaks=20,
+            spectrum_facts=scan.facts(evidence),
+            precision_ppm=3.0,
+            adduct_hypotheses=["[M+H]+"],
+            candidate_list=make_candidates(precursor),
+        )
+        isotope = state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]["isotope"]
+        self.assertIsNone(isotope["raw_ref"])
+        self.assertIn("caveat", isotope)
+
+
+class Checker(unittest.TestCase):
+    """The rules, on a state the real code produced and on mutations of it."""
+
+    def setUp(self) -> None:
+        self.request = dense_request(precursor_of_c5h2cl3n())
+        self.state = self.request.state
+        self.questions = self.request.questions
+
+    def check(self, state: dict | None = None, **kwargs) -> boundary.Report:
+        return boundary.check(
+            copy.deepcopy(state if state is not None else self.state),
+            questions=kwargs.pop("questions", copy.deepcopy(self.questions)),
+            **kwargs,
+        )
+
+    def rules(self, report: boundary.Report, rule: str) -> list[boundary.Finding]:
+        return [finding for finding in report.findings if finding.rule == rule]
+
+    def test_the_real_state_passes_every_rule(self) -> None:
+        """With every input the rules need, nothing is left unverifiable."""
+
+        report = self.check(snapshot={"candidate_count": len(self.state["candidate_set"])})
+        self.assertEqual(report.verdict, boundary.VERDICT_PASS, boundary.render(report))
+        self.assertEqual(report.counted()[boundary.VERDICT_FAIL], 0)
+        self.assertEqual(report.counted()[boundary.VERDICT_WARN], 0)
+
+    def test_a_state_without_the_declaration_is_unverifiable_not_passing(self) -> None:
+        """A pre-declaration archive. Calling this a failure would invent an intent it lacks."""
+
+        del self.state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_WARN)
+        self.assertEqual(self.rules(report, "R5_dependency_closure")[0].verdict, boundary.VERDICT_WARN)
+
+    def test_a_missing_axis_declaration_is_a_violation(self) -> None:
+        del self.state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]["isotope"]
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
+        failed = [
+            finding
+            for finding in self.rules(report, "R5_dependency_closure")
+            if finding.verdict == boundary.VERDICT_FAIL
+        ]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("isotope", failed[0].detail)
+
+    def test_a_hidden_gap_is_a_violation(self) -> None:
+        """The exact defect: the anchor is not shown and the state does not say so."""
+
+        isotope = self.state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]["isotope"]
+        isotope.pop("caveat")
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
+        self.assertTrue(
+            any(
+                "does not say so" in finding.detail
+                for finding in self.rules(report, "R5_dependency_closure")
+            )
+        )
+
+    def test_an_unnamed_dependency_is_a_violation(self) -> None:
+        self.state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]["isotope"]["raw_ref"] = None
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
+
+    def test_a_count_that_disagrees_with_the_peak_list_is_a_violation(self) -> None:
+        self.state["spectrum"]["peaks_shown"] = 3
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
+        self.assertTrue(
+            any(
+                "does not match" in finding.detail
+                for finding in self.rules(report, "R3_reduction_consistent")
+            )
+        )
+
+    def test_a_question_naming_a_field_the_state_lacks_is_a_violation(self) -> None:
+        for entry in self.state["candidate_set"]:
+            entry.pop("isotope_theory", None)
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
+        failed = [
+            finding
+            for finding in self.rules(report, "R1_question_fields_present")
+            if finding.verdict == boundary.VERDICT_FAIL
+        ]
+        self.assertTrue(failed)
+        self.assertIn("isotope_theory", failed[0].detail)
+
+    def test_an_unknown_evidence_status_is_a_violation(self) -> None:
+        self.state["spectrum"]["evidence_available"]["mass"]["status"] = "probably"
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
+
+    def test_a_field_gated_on_an_unavailable_axis_is_not_a_finding(self) -> None:
+        """Every rejection question names the mass error, including when none exists.
+
+        Found by running this checker over the archive on this machine: an EI run whose
+        acquisition records no precursor has no mass error at all, and the rejection question
+        still reads "weigh only what the state contains: the computed mass error ...". Failing
+        that archive would be a false positive, and a checker that fails the ordinary case is a
+        checker that gets switched off.
+        """
+
+        self.state["spectrum"]["evidence_available"]["mass"] = {
+            "status": "not_available",
+            "reason": "no precursor m/z was supplied or recorded",
+        }
+        for entry in self.state["candidate_set"]:
+            entry.pop("mass_error_ppm", None)
+        report = self.check(snapshot={"candidate_count": len(self.state["candidate_set"])})
+        self.assertEqual(
+            [finding for finding in report.findings if finding.subject == "mass error"], []
+        )
+        self.assertEqual(report.verdict, boundary.VERDICT_PASS, boundary.render(report))
+
+    def test_the_same_field_missing_while_the_axis_is_available_is_a_violation(self) -> None:
+        for entry in self.state["candidate_set"]:
+            entry.pop("mass_error_ppm", None)
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
+        self.assertTrue(
+            any(
+                finding.subject == "mass error" and finding.verdict == boundary.VERDICT_FAIL
+                for finding in report.findings
+            )
+        )
+
+    def test_missing_questions_are_unverifiable_rather_than_passing(self) -> None:
+        report = self.check(questions=None)
+        self.assertEqual(report.verdict, boundary.VERDICT_WARN)
+        self.assertEqual(
+            self.rules(report, "R1_question_fields_present")[0].verdict, boundary.VERDICT_WARN
+        )
+
+    def test_a_hidden_truncation_is_a_violation_and_a_declared_one_is_not(self) -> None:
+        """A run that fits in one request: any shortfall against the snapshot is a truncation."""
+
+        snapshot = {
+            "candidate_count": len(self.state["candidate_set"]) + 4,
+            "max_candidates_per_request": 40,
+        }
+        report = self.check(snapshot=snapshot)
+        self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
+        self.state["candidate_set_truncation"] = {"dropped": 4}
+        report = self.check(snapshot=snapshot)
+        self.assertEqual(report.verdict, boundary.VERDICT_PASS, boundary.render(report))
+
+    def test_a_sliced_run_is_not_a_hidden_truncation(self) -> None:
+        """A run split over several requests is not a truncated candidate set.
+
+        The snapshot counts the whole run's candidates while a slice's state carries only that
+        slice's share. Comparing the two directly reports **every multi-slice run** as a
+        violation; the per-request ceiling is what tells the two apart.
+        """
+
+        self.state["candidate_set"] = self.state["candidate_set"][:10]
+        report = self.check(
+            snapshot={"candidate_count": 40, "max_candidates_per_request": 10}
+        )
+        self.assertEqual(report.verdict, boundary.VERDICT_PASS, boundary.render(report))
+        self.assertEqual(
+            self.rules(report, "R4_candidate_truncation_declared")[0].verdict,
+            boundary.VERDICT_PASS,
+        )
+
+    def test_a_slice_that_lost_candidates_is_a_violation(self) -> None:
+        self.state["candidate_set"] = self.state["candidate_set"][:8]
+        report = self.check(
+            snapshot={"candidate_count": 40, "max_candidates_per_request": 10}
+        )
+        self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
+
+    def test_without_a_request_ceiling_a_shortfall_is_unverifiable(self) -> None:
+        self.state["candidate_set"] = self.state["candidate_set"][:10]
+        report = self.check(snapshot={"candidate_count": 40})
+        self.assertEqual(
+            self.rules(report, "R4_candidate_truncation_declared")[0].verdict,
+            boundary.VERDICT_WARN,
+        )
+
+    def test_an_absent_evidence_map_is_unverifiable_not_a_violation(self) -> None:
+        """Absent is not violated: a state older than the field can only be doubted."""
+
+        del self.state["spectrum"]["evidence_available"]
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_WARN)
+        status = self.rules(report, "R6_evidence_status")
+        self.assertEqual([finding.verdict for finding in status], [boundary.VERDICT_WARN])
+
+    def test_an_absent_peak_count_is_unverifiable_not_a_violation(self) -> None:
+        del self.state["spectrum"]["peaks_shown"]
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_WARN)
+        self.assertTrue(
+            any(
+                finding.verdict == boundary.VERDICT_WARN
+                for finding in self.rules(report, "R3_reduction_consistent")
+            )
+        )
+
+    def test_no_snapshot_leaves_truncation_unverifiable(self) -> None:
+        """An unverifiable rule keeps the report out of ``pass`` - that is the whole point."""
+
+        report = self.check()
+        finding = self.rules(report, "R4_candidate_truncation_declared")[0]
+        self.assertEqual(finding.verdict, boundary.VERDICT_WARN)
+        self.assertEqual(report.verdict, boundary.VERDICT_WARN)
+        self.assertNotEqual(report.verdict, boundary.VERDICT_PASS)
+
+    def test_an_unverifiable_rule_does_not_mask_a_violation(self) -> None:
+        self.state["spectrum"]["peaks_shown"] = 3
+        report = self.check()
+        self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
+
+
+class CommandLine(unittest.TestCase):
+    """The exit code is the contract: 1 when something is violated, 0 otherwise."""
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = pathlib.Path(self.directory.name)
+        (self.root / "states").mkdir()
+        (self.root / "questions").mkdir()
+        request = dense_request(precursor_of_c5h2cl3n())
+        self.state_path = self.root / "states" / "g20260101-000000-p1.state.json"
+        self.state_path.write_text(json.dumps(request.state), encoding="utf-8")
+        (
+            self.root / "questions" / "g20260101-000000-p1.questions.json"
+        ).write_text(json.dumps(request.questions), encoding="utf-8")
+
+    def test_an_archive_root_is_checked_and_a_clean_state_exits_zero(self) -> None:
+        self.assertEqual(boundary.main([str(self.root)]), 0)
+
+    def test_a_violated_state_exits_one(self) -> None:
+        payload = json.loads(self.state_path.read_text(encoding="utf-8"))
+        payload["spectrum"]["peaks_shown"] = 1
+        self.state_path.write_text(json.dumps(payload), encoding="utf-8")
+        self.assertEqual(boundary.main([str(self.root)]), 1)
+
+    def test_a_single_state_file_is_accepted(self) -> None:
+        self.assertEqual(boundary.main([str(self.state_path), "--quiet"]), 0)
+
+    def test_a_missing_path_is_reported_rather_than_crashing(self) -> None:
+        """A typo must read as a typo: a traceback is indistinguishable from a broken state."""
+
+        missing = self.root / "nope.json"
+        self.assertEqual(boundary.main([str(missing)]), 2)
+
+    def test_an_archive_root_with_no_states_is_reported(self) -> None:
+        empty = self.root / "empty"
+        (empty / "states").mkdir(parents=True)
+        self.assertEqual(boundary.main([str(empty)]), 2)
+
+    def test_a_state_file_that_is_not_json_object_is_reported(self) -> None:
+        broken = self.root / "states" / "broken.state.json"
+        broken.write_text("[1, 2, 3]", encoding="utf-8")
+        self.assertEqual(boundary.main([str(broken)]), 2)
+
+    def test_a_tool_payload_on_stdin_is_checked(self) -> None:
+        """A `gate_prepare` preview writes no files, so stdin is how it gets checked."""
+
+        request = dense_request(precursor_of_c5h2cl3n())
+        payload = {
+            "ok": True,
+            "state": request.state,
+            "questions": request.questions,
+            "budget": request.budget(),
+        }
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            self.assertEqual(boundary.main(["--stdin", "--quiet"]), 0)
+
+    def test_a_violated_payload_on_stdin_exits_one(self) -> None:
+        request = dense_request(precursor_of_c5h2cl3n())
+        del request.state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]["isotope"]
+        payload = {"state": request.state, "questions": request.questions}
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            self.assertEqual(boundary.main(["--stdin", "--quiet"]), 1)
+
+    def test_neither_a_path_nor_stdin_is_refused(self) -> None:
+        with self.assertRaises(SystemExit) as caught:
+            boundary.main([])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_the_worker_envelope_is_unwrapped(self) -> None:
+        """Piping the worker straight in is legitimate; its envelope is one level deeper."""
+
+        request = dense_request(precursor_of_c5h2cl3n())
+        envelope = {
+            "id": 1,
+            "ok": True,
+            "value": {"ok": True, "state": request.state, "questions": request.questions},
+        }
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(envelope))):
+            self.assertEqual(boundary.main(["--stdin", "--quiet"]), 0)
+
+    def test_a_failed_envelope_is_refused_rather_than_judged(self) -> None:
+        """Judging an error object as a state would blame the wrong file."""
+
+        envelope = {"id": 1, "ok": False, "error": {"code": "BAD_CONFIG", "message": "no source"}}
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(envelope))):
+            self.assertEqual(boundary.main(["--stdin"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

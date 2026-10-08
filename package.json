@@ -33,7 +33,8 @@
   "scripts": {
     "test:python": ".venv\\Scripts\\python.exe -m unittest discover -s tests/python -t . -p \"test_*.py\"",
     "test:node": "node tests/node/plugin.test.mjs",
-    "test": "npm run test:python && npm run test:node"
+    "test": "npm run test:python && npm run test:node",
+    "check:boundary": "cd python && ..\\.venv\\Scripts\\python.exe -m gate_core.boundary"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"

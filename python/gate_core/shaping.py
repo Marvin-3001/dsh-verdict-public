@@ -134,6 +134,130 @@ def estimate_tokens(text: str) -> int:
     return (len(text) + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
 
 
+#: The state key that declares what each measurable piece of evidence rests on.
+#:
+#: It records three levels, and the third is the one that is easy to miss: which kinds of
+#: evidence this spectrum supports (**available**), what raw item each one was measured from
+#: (**declared**), and whether that item is among the peaks quoted in the state (**shown**).
+#:
+#: Without the third level a state can cite a reading whose anchor the strongest-N reduction
+#: dropped. The reading is still correct - it was measured from the whole peak list - but a
+#: reader cannot re-derive it from what they were given, and cannot tell that from a number
+#: that was invented. §8 of the design notes is where the two rules meet.
+EVIDENCE_DEPENDENCIES_KEY = "evidence_dependencies"
+
+#: Whether a mass error was computed against the m/z the state records. Facts round to four
+#: places, so the comparison rounds too.
+_MZ_COMPARISON_DECIMALS = 4
+
+
+@dataclass
+class EvidenceAnchor:
+    """What the evidence was actually measured from, as the caller measured it.
+
+    Passed in rather than re-derived: the peak at the precursor m/z, and the m/z the mass error
+    was computed against, are decided once in the bridge - where the call's ``precursorMz`` may
+    override what the file records. Recomputing either here would be a second copy of that
+    decision, and the two copies would eventually disagree.
+    """
+
+    #: The m/z the mass error and the isotope window were anchored on.
+    precursor_mz: float | None = None
+    #: The peak itself, ``(mz, intensity)``, as an element of the peak list.
+    isotope_peak: tuple[float, float] | None = None
+
+
+def evidence_dependencies(
+    *,
+    evidence: dict[str, dict[str, object]],
+    ordered: Sequence[tuple[float, float]],
+    base: float,
+    spectrum_facts: dict[str, object],
+    anchor: EvidenceAnchor | None,
+) -> dict[str, dict[str, object]]:
+    """Declare what each measurable piece of evidence rests on, and whether it is shown.
+
+    One entry per axis in ``evidence``, mirroring its status. An ``available`` axis must name
+    the raw item it was computed from (``raw_ref``) and say whether that item is among the
+    peaks quoted in the state (``in_reduced_view``); when it is not, a ``caveat`` says so **in
+    the state**, not only in the prose of a warning.
+
+    An available axis whose raw item cannot be named keeps an entry with ``raw_ref: None``
+    rather than being omitted: a missing entry and an axis that was never measurable would
+    otherwise look the same to a reader and to the boundary checker.
+    """
+
+    dependencies: dict[str, dict[str, object]] = {}
+    recorded_precursor = spectrum_facts.get("precursor_mz")
+
+    for kind, entry in evidence.items():
+        status = entry.get("status")
+        if status != "available":
+            dependencies[kind] = {"status": status}
+            continue
+
+        if kind == "mass":
+            used = anchor.precursor_mz if anchor is not None else None
+            # The mass error rests on two scalars, not on a peak: the m/z it was computed against
+            # (named in ``raw_ref``) and the stated accuracy (in ``state.instrument``). Neither is
+            # subject to the peak reduction, so the item is in the view whenever it is named.
+            #
+            # The one thing worth saying is a *contradiction*: the state records a precursor m/z
+            # and the mass error was computed against a different one, which happens when the
+            # call's `precursorMz` overrides what the file records. A state that records no
+            # precursor at all is not a contradiction - that is the ordinary peak-CSV case - and
+            # warning there would put a caveat on most runs, which is how a warning stops being
+            # read.
+            declared: dict[str, object] = {
+                "raw_ref": f"precursor m/z {used:.4f}" if used is not None else "precursor m/z",
+                "in_reduced_view": True,
+            }
+            contradicts = (
+                used is not None
+                and isinstance(recorded_precursor, float)
+                and round(used, _MZ_COMPARISON_DECIMALS) != recorded_precursor
+            )
+            if contradicts:
+                declared["in_reduced_view"] = False
+                declared["caveat"] = (
+                    f"the mass error was computed against m/z {used:.4f}, which is not the "
+                    f"precursor_mz recorded in this state ({recorded_precursor}); the number is "
+                    "right for the m/z named here, not for the recorded one"
+                )
+            dependencies[kind] = declared
+            continue
+
+        if kind == "isotope" and anchor is not None and anchor.isotope_peak is not None:
+            anchor_mz, anchor_intensity = anchor.isotope_peak
+            shown = any(peak == anchor.isotope_peak for peak in ordered)
+            declared = {
+                "raw_ref": f"peak at m/z {anchor_mz:.4f}",
+                "anchor_intensity_percent": (
+                    round(anchor_intensity / base * 100, 3) if base > 0 else None
+                ),
+                "in_reduced_view": shown,
+            }
+            if not shown:
+                declared["caveat"] = (
+                    f"the peak this reading is anchored on (m/z {anchor_mz:.4f}) is not among "
+                    f"the {len(ordered)} peak(s) shown above: the reading was measured from the "
+                    "whole peak list, so it cannot be re-derived from this state alone"
+                )
+            dependencies[kind] = declared
+            continue
+
+        dependencies[kind] = {
+            "raw_ref": None,
+            "in_reduced_view": False,
+            "caveat": (
+                "this axis is reported as available, but the item it was measured from was not "
+                "given to the state builder, so it cannot be named here"
+            ),
+        }
+
+    return dependencies
+
+
 def build_state(
     *,
     peaks: Sequence[tuple[float, float]],
@@ -144,6 +268,7 @@ def build_state(
     candidate_list: Sequence[Candidate],
     truncation: dict[str, object] | None = None,
     notes: Sequence[str] = (),
+    anchor: EvidenceAnchor | None = None,
 ) -> dict[str, object]:
     """Assemble the ``state`` object.
 
@@ -152,6 +277,11 @@ def build_state(
     them are sent; the total is always stated, so a reader can see how much was left
     out. The full peak list never goes into a state — a 6000-peak spectrum is orders of
     magnitude past the request budget, and the whole table is written to disk instead.
+
+    What the reduction leaves out is declared alongside it: ``evidence_dependencies`` names,
+    for every measurable piece of evidence, the raw item it was measured from and whether that
+    item survived the reduction. A cited reading whose anchor was dropped is therefore visible
+    as such instead of looking like a number nothing supports.
     """
 
     ordered = sorted(peaks, key=lambda peak: peak[1], reverse=True)[:max_peaks]
@@ -161,6 +291,7 @@ def build_state(
         for mz, intensity in ordered
     ]
 
+    availability = spectrum_facts.get("evidence_available")
     state: dict[str, object] = {
         "spectrum": {
             **spectrum_facts,
@@ -168,6 +299,13 @@ def build_state(
             "peaks_shown": len(quoted),
             "peaks_normalized_to_base_peak": True,
             "peaks": quoted,
+            EVIDENCE_DEPENDENCIES_KEY: evidence_dependencies(
+                evidence=availability if isinstance(availability, dict) else {},
+                ordered=ordered,
+                base=base,
+                spectrum_facts=spectrum_facts,
+                anchor=anchor,
+            ),
         },
         "candidate_set": [candidate.as_state() for candidate in candidate_list],
     }
@@ -284,6 +422,7 @@ def build_request(
     truncation: dict[str, object] | None = None,
     notes: Sequence[str] = (),
     enforce_budget: bool = True,
+    anchor: EvidenceAnchor | None = None,
 ) -> ShapedRequest:
     """Build one request from a spectrum and a candidate set.
 
@@ -315,6 +454,7 @@ def build_request(
         candidate_list=candidates,
         truncation=truncation,
         notes=notes,
+        anchor=anchor,
     )
     questions, mapping = build_questions(
         candidates, precision_ppm=precision_ppm, ask_isotope=ask_isotope
