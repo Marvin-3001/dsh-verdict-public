@@ -77,6 +77,36 @@ def dependency_block(request: shaping.ShapedRequest) -> dict:
     return request.state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]
 
 
+#: What R5 says when the declaration cannot be checked because nothing was measurable. The
+#: checker prints this to the reader, so the test asserts on the wording a reader would see.
+NO_EVIDENCE_DETAIL = "no evidence axis is available"
+
+
+def no_precursor_request(precursor: float) -> shaping.ShapedRequest:
+    """A real state that measured nothing: a peak list with no precursor recorded.
+
+    Built through the same producer as every other state here, so the declaration it carries
+    is the one the code writes - not a hand-made block that could pass for the wrong reason.
+    This is the ordinary EI / peak-CSV-without-precursor run: the mass axis has no reference
+    mass, the isotope axis cannot identify M+0, and fragmentation is not computed at all.
+    """
+
+    scan = spectrum_module.Spectrum(
+        mz=[100.0, 50.0, 51.0, 52.0],
+        intensity=[1000.0, 500.0, 400.0, 300.0],
+        precursor_mz=None,
+        ms_level=1,
+    )
+    evidence = scan.evidence_availability(precision_ppm=None, precursor_mz=None)
+    return shaping.build_request(
+        peaks=scan.peaks,
+        candidates=make_candidates(precursor),
+        spectrum_facts=scan.facts(evidence),
+        precision_ppm=None,
+        max_peaks=20,
+    )
+
+
 class Declaration(unittest.TestCase):
     """What the state says about what its readings rest on."""
 
@@ -217,6 +247,58 @@ class Checker(unittest.TestCase):
         report = self.check()
         self.assertEqual(report.verdict, boundary.VERDICT_WARN)
         self.assertEqual(self.rules(report, "R5_dependency_closure")[0].verdict, boundary.VERDICT_WARN)
+
+    def test_a_run_that_measured_nothing_says_so_instead_of_staying_silent(self) -> None:
+        """No available axis: one warning, not no output.
+
+        The declaration is intact and mirrors every axis, so there is nothing to fail. Reporting
+        nothing at all was what this rule used to do here, and it made this run's table shorter
+        than a run that did compute evidence and declared it - that is, the run with no evidence
+        looked like the cleaner one. R5 is the rule that says how many readings a judgement rests
+        on, so "none" is a thing it has to say.
+        """
+
+        request = no_precursor_request(precursor_of_c5h2cl3n())
+        statuses = {
+            entry["status"] for entry in request.state["spectrum"]["evidence_available"].values()
+        }
+        self.assertNotIn("available", statuses, "this fixture must measure nothing")
+        self.assertEqual(
+            set(request.state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]),
+            set(request.state["spectrum"]["evidence_available"]),
+            "the declaration still mirrors every axis; only its subject is missing",
+        )
+
+        findings = boundary.check_dependency_closure(copy.deepcopy(request.state))
+        self.assertEqual(len(findings), 1, [finding.detail for finding in findings])
+        self.assertEqual(findings[0].rule, "R5_dependency_closure")
+        self.assertEqual(findings[0].verdict, boundary.VERDICT_WARN)
+        self.assertEqual(findings[0].subject, "evidence_dependencies")
+        self.assertIn(NO_EVIDENCE_DETAIL, findings[0].detail)
+
+        # And through the whole checker: R5 is present, and it is not silent.
+        report = self.check(copy.deepcopy(request.state), questions=None)
+        r5 = self.rules(report, "R5_dependency_closure")
+        self.assertEqual([finding.verdict for finding in r5], [boundary.VERDICT_WARN])
+        self.assertIn(NO_EVIDENCE_DETAIL, r5[0].detail)
+
+    def test_the_new_branch_does_not_fire_while_an_axis_is_available(self) -> None:
+        """The regression guard: a state with a usable axis keeps the per-axis findings.
+
+        The real state's two available axes are declared, and both items are accounted for: one
+        is quoted, the other is not and the state says so. That is four passes today; what this
+        test is about is that they are still there and that the "nothing was measurable" warning
+        is not among them.
+        """
+
+        report = self.check(snapshot={"candidate_count": len(self.state["candidate_set"])})
+        self.assertEqual(report.verdict, boundary.VERDICT_PASS, boundary.render(report))
+        r5 = self.rules(report, "R5_dependency_closure")
+        self.assertEqual(len(r5), 4, boundary.render(report))
+        self.assertTrue(all(finding.verdict == boundary.VERDICT_PASS for finding in r5))
+        self.assertFalse(any(NO_EVIDENCE_DETAIL in finding.detail for finding in r5))
+        subjects = {finding.subject for finding in r5}
+        self.assertEqual(subjects, {"mass", "isotope"})
 
     def test_a_missing_axis_declaration_is_a_violation(self) -> None:
         del self.state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]["isotope"]

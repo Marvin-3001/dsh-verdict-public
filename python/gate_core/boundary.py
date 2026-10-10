@@ -390,6 +390,13 @@ def check_dependency_closure(state: dict[str, object]) -> list[Finding]:
     declaration existed, and calling that a violation would mean inventing an intent the file
     does not carry. A state that carries the declaration and breaks it is a different thing: the
     producer knew the contract.
+
+    A state whose declaration is intact but which has **no available axis at all** is ``warn``
+    too, and that one is said out loud rather than left as no output: with nothing measured there
+    is nothing to declare, so a run that computed no evidence would produce fewer findings than a
+    run that computed some and declared it honestly - and a table read by "more passes is
+    cleaner" would rank it the better run. The number of readings a judgement rests on is exactly
+    what a reader has to be able to see.
     """
 
     spectrum = state.get("spectrum")
@@ -418,6 +425,27 @@ def check_dependency_closure(state: dict[str, object]) -> list[Finding]:
                 verdict=VERDICT_WARN,
                 subject="evidence_dependencies",
                 detail="there is no availability map to check the declaration against",
+            )
+        ]
+
+    if not any(
+        isinstance(entry, dict) and entry.get("status") == "available"
+        for entry in evidence.values()
+    ):
+        # Nothing was measurable in this run, so there is nothing the declaration could be
+        # checked against. That is unverifiable, not clean: returning no finding at all would
+        # make this run's table shorter (and so better looking) than a run that did compute
+        # evidence and declared it, which is the comparison a reader must not be handed.
+        return [
+            Finding(
+                rule="R5_dependency_closure",
+                verdict=VERDICT_WARN,
+                subject="evidence_dependencies",
+                detail=(
+                    "no evidence axis is available in this run, so there is no reading whose "
+                    "dependency could be checked: the judgement this state describes does not "
+                    "rest on any computed evidence"
+                ),
             )
         ]
 
