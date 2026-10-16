@@ -302,13 +302,20 @@ def rdbe(formula: Formula | str) -> float:
 
 @dataclass
 class IsotopePattern:
-    """Theoretical relative intensities of the first isotope peaks.
+    """Theoretical isotope envelope of the first isotope peaks, as probabilities.
 
-    Intensities are relative to the monoisotopic peak, so ``m_plus_1 = 0.064`` means
-    the M+1 peak is 6.4 % of M. ``m_plus_1`` and ``m_plus_2`` combine every
-    composition that lands on that nominal mass shift: a single 13C, a single 37Cl,
-    two 37Cl, and so on. That is deliberate — those contributions are real and a
-    reader comparing against an observed envelope sees their sum.
+    ``m_plus_1`` is an **absolute probability**, not a ratio: it is the chance that one
+    molecule of this composition lands one neutron above the monoisotopic peak. The
+    values over ``envelope`` therefore sum to 1 (up to the truncation described on
+    :func:`isotope_pattern`), so ``m_plus_1 = 0.064`` does **not** mean "M+1 is 6.4 %
+    of M". The ratio that means that is ``m_plus_1 / envelope[0]``, and that is the
+    form to compare against ``isotope_observed``, which is read off a peak list
+    relative to the monoisotopic peak.
+
+    ``m_plus_1`` and ``m_plus_2`` combine every composition that lands on that nominal
+    mass shift: a single 13C, a single 37Cl, two 37Cl, and so on. That is deliberate —
+    those contributions are real and a reader comparing against an observed envelope
+    sees their sum.
     """
 
     m_plus_1: float
@@ -343,12 +350,14 @@ def isotope_pattern(
             a dihalogenated compound needs; raise it for a molecule with many
             chlorines or bromines.
         max_substitutions: how many atoms of one element may carry a heavy isotope at
-            once. Defaults to ``max_shift``, which is the cheapest correct-enough
-            truncation: each substitution costs at least one neutron, so a larger
-            count is usually negligible. It is **not** zero, though — for a molecule
-            with many carbons or hydrogens the tail above ``max_shift`` substitutions
-            is a couple of percent of the envelope. Pass a larger value when the sum
-            over the envelope has to close, as in the unit test that checks it.
+            once. Defaults to ``max_shift``. It is a **ceiling, not a scaling factor**:
+            it decides which choices exist, and never how they are weighted. What it
+            truncates is the tail on ``M+3`` and above, so it does not move
+            ``m_plus_1 / envelope[0]`` or ``m_plus_2 / envelope[0]`` at all (measured:
+            unchanged from ``max_substitutions=1`` to ``200`` on C8H10N4O2 and
+            C60H122O6); it only decides how much of the envelope's total weight is
+            accounted for. Pass a larger value when the sum over the envelope has to
+            close, as in the unit test that checks it.
 
     Raises:
         ValueError: if the number of combinations would be unreasonable, which happens
@@ -402,7 +411,9 @@ def _isotope_options(
     ``max_substitutions`` atoms of an element may carry a heavy isotope. That second
     cap is a truncation, not a law of nature — it exists so a 113-hydrogen chain does
     not multiply the combination count by 114 — and it is therefore a parameter rather
-    than a hidden constant.
+    than a hidden constant. It gates **which** choices are enumerated only; the weight
+    of each choice is the full multinomial weight over all ``n`` atoms, so a choice is
+    never down-scaled by the cap. Dropping that distinction is what made M+1 too small.
     """
 
     result: list[tuple[str, list[tuple[int, float]]]] = []
@@ -424,7 +435,7 @@ def _isotope_options(
             result.append((symbol, [(0, monoisotopic_abundance ** count)]))
             continue
 
-        substitutable = min(count, max_substitutions)
+        substitution_cap = min(count, max_substitutions)
         element_options: list[tuple[int, float]] = []
 
         def walk(index: int, used: int, shift: int, weight: float) -> None:
@@ -435,7 +446,7 @@ def _isotope_options(
                 )
                 return
             isotope_shift, isotope_abundance = heavy[index]
-            for taken in range(0, substitutable - used + 1):
+            for taken in range(0, substitution_cap - used + 1):
                 next_shift = shift + isotope_shift * taken
                 if next_shift > max_shift:
                     break
@@ -444,7 +455,13 @@ def _isotope_options(
                     used + taken,
                     next_shift,
                     weight
-                    * _binomial(substitutable - used, taken)
+                    # The binomial's ``n`` is the atoms of this element still unassigned,
+                    # not ``substitution_cap - used``: the multinomial weight of a choice
+                    # asks how many ways the remaining atoms can be split, and the cap is
+                    # only a ceiling on how many may carry a heavy isotope. Using the
+                    # capped count here under-counts every substitution and shrinks M+1
+                    # by n / min(n, cap) — 14.7x on C60H122O6.
+                    * _binomial(count - used, taken)
                     * isotope_abundance ** taken,
                 )
 

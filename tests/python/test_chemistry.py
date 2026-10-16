@@ -187,10 +187,9 @@ class IsotopePattern(unittest.TestCase):
     def test_the_envelope_sums_to_almost_one(self) -> None:
         """A closed-form check on the whole computation, not on one term.
 
-        Closing the sum requires a deeper shift and a higher substitution cap than the
-        defaults, which is the honest statement of what the defaults truncate: for a
-        molecule with many carbons or hydrogens the tail beyond ``max_shift``
-        substitutions is around two percent of the envelope.
+        With enough shift depth and a high enough substitution cap the envelope closes:
+        what is left over is the weight of compositions above ``max_shift`` neutrons,
+        which is what the defaults truncate.
         """
 
         for formula, depth, substitutions in (
@@ -206,16 +205,34 @@ class IsotopePattern(unittest.TestCase):
                 )
                 self.assertAlmostEqual(sum(pattern.envelope.values()), 1.0, places=4)
 
-    def test_the_default_substitution_cap_truncates_a_small_tail(self) -> None:
-        """The truncation is documented behaviour, so it is pinned rather than implied."""
+    def test_the_substitution_cap_truncates_without_rescaling_the_ratio(self) -> None:
+        """The cap decides which choices exist, never how they are weighted.
 
-        truncated = chemistry.isotope_pattern("C6H6", max_shift=4)
-        complete = chemistry.isotope_pattern("C6H6", max_shift=4, max_substitutions=6)
-        self.assertLess(sum(truncated.envelope.values()), 1.0)
-        self.assertAlmostEqual(sum(complete.envelope.values()), 1.0, places=4)
-        # The truncated tail is a couple of percent, not a rounding error.
-        self.assertGreater(1.0 - sum(truncated.envelope.values()), 0.01)
-        self.assertLess(1.0 - sum(truncated.envelope.values()), 0.05)
+        It truncates the tail on M+3 and above, so it moves the envelope's total weight
+        and nothing else: the M+1/M+0 ratio is the same at every cap. Reading the cap as
+        part of the binomial's ``n`` is exactly the mistake this pins — it made every
+        substitution weight too small by ``n / min(n, cap)``.
+        """
+
+        # The default cap (== max_shift) leaves essentially nothing out of this envelope.
+        default = chemistry.isotope_pattern("C6H6", max_shift=4)
+        self.assertLess(1.0 - sum(default.envelope.values()), 1e-6)
+
+        # A genuinely tight cap does truncate: one substitution cannot carry the tail.
+        tight = chemistry.isotope_pattern("C6H6", max_shift=4, max_substitutions=1)
+        self.assertGreater(1.0 - sum(tight.envelope.values()), 0.001)
+
+        # ... and the ratio it is compared on does not move at all.
+        ratios = {
+            cap: (
+                lambda p: p.m_plus_1 / p.envelope[0]
+            )(chemistry.isotope_pattern("C6H6", max_shift=4, max_substitutions=cap))
+            for cap in (1, 2, 4, 200)
+        }
+        for cap, ratio in ratios.items():
+            with self.subTest(cap=cap):
+                self.assertAlmostEqual(ratio, ratios[4], places=9)
+        self.assertAlmostEqual(ratios[4], 0.065584, places=5)
 
     def test_a_substitution_cap_below_one_is_refused(self) -> None:
         with self.assertRaises(ValueError):
@@ -233,7 +250,55 @@ class IsotopePattern(unittest.TestCase):
         self.assertGreater(six.m_plus_1, one.m_plus_1)
         # M+1 / M+0 is the familiar "about 1.1 % per carbon".
         self.assertAlmostEqual(one.m_plus_1 / one.envelope[0], 0.011276, places=5)
-        self.assertAlmostEqual(six.m_plus_1 / six.envelope[0], 0.065814, places=5)
+        self.assertAlmostEqual(six.m_plus_1 / six.envelope[0], 0.066505, places=5)
+
+    def test_m_plus_one_is_one_substitution_per_atom_not_per_cap(self) -> None:
+        """The counterexample for the multinomial weight, pinned as a ratio.
+
+        Each element's M+1 term carries a factor of ``C(n, 1) = n``, the number of atoms
+        that could be the heavy one. Weighting by ``min(n, max_substitutions)`` instead
+        shrank it by ``n / min(n, 4)``, which left every carbon- or hydrogen-rich formula
+        far too small: caffeine came out at 0.0591 where 0.1031 is right, and
+        C60H122O6 at 0.0452 where 0.6653 is right. These four ratios are the closed
+        form ``sum(comb(n,1) * a1 * mono**(n-1)) / prod(mono**n)``, computed
+        independently of this module.
+        """
+
+        for formula, expected in (
+            ("C6H6", 0.065584),
+            ("C8H10N4O2", 0.103051),
+            ("C6H12O6", 0.068560),
+            ("C9H8O4", 0.099785),
+        ):
+            with self.subTest(formula=formula):
+                pattern = chemistry.isotope_pattern(formula)
+                self.assertAlmostEqual(
+                    pattern.m_plus_1 / pattern.envelope[0], expected, places=5
+                )
+
+    def test_the_envelope_is_a_probability_distribution(self) -> None:
+        """Absolute probabilities, so the envelope closes even at the default cap.
+
+        The same defect that shrank M+1 also left every element's option weights short of
+        one, and with it the envelope: caffeine summed to 0.9572, C21H34O6 to 0.8260 and
+        C60H122O6 to 0.5375. The residue that is left now is a different quantity — the
+        weight of compositions above ``max_shift`` neutrons, which is what ``max_shift``
+        is for and which no substitution cap recovers (C60H122O6 keeps 9e-4 of it). Each
+        formula's residue is pinned so a future change to either cap has to face it.
+        """
+
+        for formula, residue in (
+            ("C8H10N4O2", 9.4e-7),
+            ("C21H34O6", 3.5e-5),
+            ("C6H12O6", 4.6e-6),
+            ("C9H8O4", 3.3e-6),
+            ("C60H122O6", 9.0e-4),
+        ):
+            with self.subTest(formula=formula):
+                pattern = chemistry.isotope_pattern(formula)
+                gap = 1.0 - sum(pattern.envelope.values())
+                self.assertLess(gap, residue * 1.5)
+                self.assertGreater(gap, residue * 0.5)
 
     def test_a_single_34s_sulfur_makes_an_m_plus_two_peak(self) -> None:
         """C2H6S: the 34S term alone is 4.2 % of M+0, so M+2/M+1 is about 1.5.
@@ -245,9 +310,9 @@ class IsotopePattern(unittest.TestCase):
 
         pattern = chemistry.isotope_pattern("C2H6S")
         self.assertAlmostEqual(pattern.envelope[0], 0.9290396, places=6)
-        self.assertAlmostEqual(pattern.m_plus_1, 0.0278592, places=6)
-        self.assertAlmostEqual(pattern.m_plus_2, 0.0418467, places=6)
-        self.assertAlmostEqual(pattern.m_plus_2 / pattern.m_plus_1, 1.5021, places=3)
+        self.assertAlmostEqual(pattern.m_plus_1, 0.0280729, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2, 0.0418531, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2 / pattern.m_plus_1, 1.4909, places=3)
 
     def test_bromine_gives_a_near_equal_pair_two_daltons_apart(self) -> None:
         """Br is the element whose M+2 approaches M+1, and it sits at +2, not +1."""
@@ -363,7 +428,7 @@ class Enumeration(unittest.TestCase):
         best = min(found, key=lambda candidate: abs(candidate.neutral_mass - target))
         self.assertEqual(best.formula, "C6H6")
         self.assertAlmostEqual(best.rdbe, 4.0, places=9)
-        self.assertAlmostEqual(best.isotope.m_plus_1, 0.0409617, places=6)
+        self.assertAlmostEqual(best.isotope.m_plus_1, 0.0614426, places=6)
         self.assertEqual(best.as_dict()["formula"], "C6H6")
 
 
