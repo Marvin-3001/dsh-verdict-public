@@ -359,11 +359,12 @@ def build_questions(
                 "type": "noul",
                 "instructions": (
                     f"For candidate {candidate.candidate_id}, the observed M+1 and M+2 "
-                    "intensities relative to its monoisotopic peak are given in the state "
-                    "as isotope_observed, and the values computed for this candidate's "
-                    "formula are given as isotope_theory. Do they agree closely enough for "
-                    "this candidate to remain plausible? The values are already computed; "
-                    "do not recalculate them."
+                    "intensities are given in the state as isotope_observed, and the "
+                    "values computed for this candidate's formula are given as "
+                    "isotope_theory. Both are expressed relative to the monoisotopic "
+                    "peak, so they are directly comparable. Do they agree closely enough "
+                    "for this candidate to remain plausible? The values are already "
+                    "computed; do not recalculate them."
                 ),
             }
             mapping[question_id] = candidate.candidate_id

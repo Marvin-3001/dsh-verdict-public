@@ -267,7 +267,8 @@ def load_nist_hits(
                 candidate.neutral_mass = chemistry.monoisotopic_mass(species)
                 candidate.rdbe = chemistry.rdbe(species)
                 pattern = chemistry.isotope_pattern(species)
-                candidate.isotope_theory = pattern.as_dict()
+                # Relative to the monoisotopic peak, the scale `isotope_observed` is in.
+                candidate.isotope_theory = pattern.as_observed_ratios()
                 if precursor_mz is not None:
                     target = chemistry.neutral_mass_from_precursor(precursor_mz, adduct)
                     candidate.assumed_adduct = adduct
@@ -420,7 +421,8 @@ def enumerate_candidates(
             reader_notes=plausibility_notes(item.rdbe),
         )
         if include_isotope_theory:
-            candidate.isotope_theory = item.isotope.as_dict()
+            # Relative to the monoisotopic peak, the scale `isotope_observed` is in.
+            candidate.isotope_theory = item.isotope.as_observed_ratios()
         candidates.append(candidate)
 
     if not candidates:
@@ -516,8 +518,11 @@ def observed_isotope_from_peaks(
 ) -> dict[str, float] | None:
     """Read M+1 and M+2 intensities off a peak list, relative to the M+0 peak.
 
-    The observed counterpart of :meth:`chemistry.IsotopePattern.as_dict`, so the model
-    compares two numbers that mean the same thing.
+    The observed counterpart of :meth:`chemistry.IsotopePattern.as_observed_ratios`,
+    which divides the theoretical intensities by the same M+0 share. That is what makes
+    the two numbers comparable: ``IsotopePattern.as_dict`` returns **absolute**
+    probabilities, whose denominator is the whole envelope, and comparing those against
+    a ratio inflates every apparent mismatch by ``1 / P(M+0)``.
 
     This is a **crude** reading and is labelled as such wherever it is used: it sums
     whatever peaks fall in a window one and two nominal daltons above

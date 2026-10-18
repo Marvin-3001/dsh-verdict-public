@@ -324,7 +324,34 @@ class IsotopePattern:
     envelope: dict[int, float] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, float]:
+        """The pattern as absolute probabilities.
+
+        This is the object's own view, and it is deliberately **not** the form to hand
+        to a judgement: ``isotope_observed`` is read off a peak list relative to the
+        monoisotopic peak, so the two are not on the same scale. Use
+        :meth:`as_observed_ratios` for that comparison.
+        """
+
         return {"m_plus_1": self.m_plus_1, "m_plus_2": self.m_plus_2}
+
+    def as_observed_ratios(self) -> dict[str, float]:
+        """``m_plus_1 / envelope[0]`` and ``m_plus_2 / envelope[0]``.
+
+        The form :func:`gate_core.candidates.observed_isotope_from_peaks` returns: both
+        sides are then measured against the monoisotopic peak, which is the only way a
+        model can be asked whether they agree. Handing it the absolute probabilities
+        instead inflates every apparent mismatch by ``1 / P(M+0)`` — a factor that
+        depends only on the formula, and therefore differs from candidate to candidate.
+        """
+
+        monoisotopic = self.envelope.get(0, 0.0)
+        if monoisotopic <= 0.0:
+            # No monoisotopic share to divide by: return the numbers rather than invent one.
+            return self.as_dict()
+        return {
+            "m_plus_1": self.m_plus_1 / monoisotopic,
+            "m_plus_2": self.m_plus_2 / monoisotopic,
+        }
 
 
 def isotope_pattern(
@@ -498,14 +525,19 @@ class EnumeratedFormula:
     mass_error_ppm_by_adduct: dict[str, float]
 
     def as_dict(self) -> dict[str, object]:
+        """The enumerated formula as a plain dict.
+
+        ``isotope_theory`` is expressed the way the state expresses it — relative to the
+        monoisotopic peak — so the same key name cannot mean two different things
+        depending on who serialised it. :meth:`IsotopePattern.as_dict` is the absolute
+        form and is not comparable against ``isotope_observed``.
+        """
+
         return {
             "formula": self.formula,
             "neutral_mass": round(self.neutral_mass, _MASS_DIGITS),
             "rdbe": round(self.rdbe, 2),
-            "isotope_theory": {
-                "m_plus_1": round(self.isotope.m_plus_1, 4),
-                "m_plus_2": round(self.isotope.m_plus_2, 4),
-            },
+            "isotope_theory": self.isotope.as_observed_ratios(),
             "mass_error_ppm_by_adduct": {
                 label: round(value, 2)
                 for label, value in self.mass_error_ppm_by_adduct.items()

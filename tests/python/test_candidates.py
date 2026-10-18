@@ -351,6 +351,46 @@ class ObservedIsotope(unittest.TestCase):
     def test_returns_nothing_for_an_empty_peak_list(self) -> None:
         self.assertIsNone(candidates.observed_isotope_from_peaks([], 100.0))
 
+    def test_a_perfect_theoretical_spectrum_matches_its_own_pattern(self) -> None:
+        """Both sides of the isotope question must be on one scale.
+
+        A peak list built to be exactly the theoretical envelope is the one spectrum whose
+        answer is known in advance: the observed ratio must equal the theoretical ratio.
+        If the theory side is left as an absolute probability it comes out at
+        ``1 / P(M+0)`` instead — 1.113 with caffeine — and that is the bug this pins.
+        """
+
+        for formula in ("C8H10N4O2", "C21H34O6"):
+            with self.subTest(formula=formula):
+                pattern = chemistry.isotope_pattern(formula)
+                peaks = [
+                    (500.0, pattern.envelope[0]),
+                    (501.0, pattern.envelope[1]),
+                    (502.0, pattern.envelope[2]),
+                ]
+                observed = candidates.observed_isotope_from_peaks(peaks, 500.0)
+                self.assertIsNotNone(observed)
+                theory = pattern.as_observed_ratios()
+                self.assertAlmostEqual(
+                    observed["m_plus_1"] / theory["m_plus_1"], 1.0, places=6
+                )
+                self.assertAlmostEqual(
+                    observed["m_plus_2"] / theory["m_plus_2"], 1.0, places=6
+                )
+
+    def test_the_stored_theoretical_pattern_is_on_the_observed_scale(self) -> None:
+        """What reaches the state is the ratio, not the absolute probability."""
+
+        path = write_hits(["1,800,850,55.50,X,0,C8H10N4O2,194.08,mainlib,1,0"])
+        hit = candidates.load_nist_hits(path)[0]
+        pattern = chemistry.isotope_pattern("C8H10N4O2")
+        self.assertIsNotNone(hit.isotope_theory)
+        self.assertAlmostEqual(
+            hit.isotope_theory["m_plus_1"], pattern.m_plus_1 / pattern.envelope[0], places=5
+        )
+        self.assertAlmostEqual(hit.isotope_theory["m_plus_1"], 0.103051, places=5)
+        self.assertNotAlmostEqual(hit.isotope_theory["m_plus_1"], 0.092625, places=3)
+
 
 class MolecularIonGuess(unittest.TestCase):
     def test_takes_the_heaviest_peak_above_the_floor(self) -> None:

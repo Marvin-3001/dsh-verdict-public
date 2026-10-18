@@ -369,6 +369,45 @@ class IsotopePattern(unittest.TestCase):
         value = chemistry.isotope_pattern("C6H6").as_dict()
         self.assertEqual(set(value), {"m_plus_1", "m_plus_2"})
 
+    def test_the_observed_form_is_relative_to_the_monoisotopic_peak(self) -> None:
+        """The scale ``isotope_observed`` is in, pinned as a ratio.
+
+        ``as_dict`` returns absolute probabilities, whose denominator is the whole
+        envelope. ``isotope_observed`` is read off a peak list relative to the M+0 peak,
+        so handing it the absolute form inflates every apparent mismatch by
+        ``1 / P(M+0)`` — 1.113x on caffeine, 1.414x on C22H38OS2. These two ratios are
+        also what the closed-form multinomial gives; the values are not derived here.
+        """
+
+        for formula, expected in (
+            ("C6H6", 0.065584),
+            ("C8H10N4O2", 0.103051),
+        ):
+            with self.subTest(formula=formula):
+                pattern = chemistry.isotope_pattern(formula)
+                ratios = pattern.as_observed_ratios()
+                self.assertAlmostEqual(ratios["m_plus_1"], expected, places=5)
+                # The absolute form is untouched, and the two differ only by P(M+0).
+                self.assertAlmostEqual(
+                    ratios["m_plus_1"] * pattern.envelope[0], pattern.m_plus_1, places=12
+                )
+                self.assertNotAlmostEqual(
+                    pattern.as_dict()["m_plus_1"], ratios["m_plus_1"], places=3
+                )
+
+    def test_the_enumerated_form_carries_the_same_scale_as_the_state(self) -> None:
+        """Same key name, same meaning: ``EnumeratedFormula.as_dict`` is not absolute."""
+
+        target = chemistry.monoisotopic_mass("C6H6")
+        best = min(
+            chemistry.enumerate_formulas(target, 1.0, elements=["C", "H"]),
+            key=lambda candidate: abs(candidate.neutral_mass - target),
+        )
+        self.assertEqual(best.formula, "C6H6")
+        self.assertAlmostEqual(
+            best.as_dict()["isotope_theory"]["m_plus_1"], 0.065584, places=5
+        )
+
 
 class Enumeration(unittest.TestCase):
     def test_finds_the_known_formula_from_its_exact_mass(self) -> None:
