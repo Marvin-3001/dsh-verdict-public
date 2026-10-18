@@ -409,6 +409,62 @@ def read_peak_csv(path: pathlib.Path) -> Spectrum:
     return spectrum
 
 
+@dataclass
+class _SelectionStats:
+    """What the mzML walk saw, so an empty selection can say why it is empty.
+
+    The buckets are disjoint: each scan increments at most one of them. A scan that is
+    selected, or merely outside the window, increments none. That is what lets the error
+    message be read as a breakdown of the run rather than a list of guesses.
+    """
+
+    scans: int = 0
+    other_level: int = 0
+    no_retention_time: int = 0
+    no_peaks: int = 0
+
+
+def _selection_message(
+    path: pathlib.Path,
+    *,
+    ms_level: int | None,
+    mode: str,
+    window_min: float,
+    retention_time_min: float,
+    stats: _SelectionStats,
+) -> str:
+    """The ``NO_SPECTRUM`` message, including what the walk saw when it saw anything."""
+
+    level = f"MS{ms_level}" if ms_level is not None else "MS"
+    message = (
+        f"'{path}' holds no {level} spectrum within {window_min} min of "
+        f"{retention_time_min} min" + (f" in mode '{mode}'" if mode != "nearest" else "")
+    )
+    if stats.scans == 0:
+        return message + ". The file contains no spectra at all."
+
+    counts = (
+        (stats.other_level, "at another MS level"),
+        (stats.no_retention_time, "without a readable retention time"),
+        (stats.no_peaks, "within the window without a readable peak list"),
+    )
+    parts = [f"{count} {label}" for count, label in counts if count]
+    if parts:
+        detail = f"{stats.scans} scan(s) were read: " + ", ".join(parts)
+    else:
+        detail = f"{stats.scans} scan(s) were read and none fell within the window"
+
+    # The advice must not point at the retention time when the counts already name a
+    # different cause: that is exactly how this message misled its first readers.
+    if stats.other_level == stats.scans or stats.no_retention_time == stats.scans:
+        advice = ""
+    elif stats.no_peaks:
+        advice = " Check that the scans have readable peak arrays."
+    else:
+        advice = " Check the retention time against the run, or relax `windowMin`."
+    return message + ". " + detail + "." + advice
+
+
 def read_mzml_spectrum(
     path: pathlib.Path,
     *,
@@ -448,6 +504,7 @@ def read_mzml_spectrum(
             "with 'mz,intensity' columns instead.",
         ) from error
 
+    stats = _SelectionStats()
     reader = pymzml.run.Reader(str(path))
     try:
         selected = _select_from_reader(
@@ -457,6 +514,7 @@ def read_mzml_spectrum(
             mode=mode,
             window_min=window_min,
             merge_tolerance=merge_tolerance,
+            stats=stats,
         )
     finally:
         # pymzML opens the file before parsing and does not close it on every error path,
@@ -473,10 +531,14 @@ def read_mzml_spectrum(
     if selected is None:
         raise GateError(
             NO_SPECTRUM,
-            f"'{path}' holds no MS{ms_level if ms_level is not None else ''} spectrum within "
-            f"{window_min} min of {retention_time_min} min"
-            + (f" in mode '{mode}'" if mode != "nearest" else "")
-            + ". Check the retention time against the run, or relax `windowMin`.",
+            _selection_message(
+                path,
+                ms_level=ms_level,
+                mode=mode,
+                window_min=window_min,
+                retention_time_min=retention_time_min,
+                stats=stats,
+            ),
         )
     selected.source = str(path)
     selected.source_kind = "mzml"
@@ -491,6 +553,7 @@ def _select_from_reader(
     mode: str,
     window_min: float,
     merge_tolerance: float,
+    stats: _SelectionStats | None = None,
 ) -> Spectrum | None:
     """Walk a pymzML reader and build the requested spectrum."""
 
@@ -499,17 +562,25 @@ def _select_from_reader(
     merged: dict[float, float] = {}
 
     for run_spectrum in reader:  # type: ignore[union-attr]
+        if stats is not None:
+            stats.scans += 1
         level = _ms_level_of(run_spectrum)
         if ms_level is not None and level != ms_level:
+            if stats is not None:
+                stats.other_level += 1
             continue
         rt = _retention_time_of(run_spectrum)
         if rt is None:
+            if stats is not None:
+                stats.no_retention_time += 1
             continue
         distance = abs(rt - retention_time_min)
         if distance > window_min:
             continue
         peaks = _peak_arrays(run_spectrum)
-        if not peaks:
+        if peaks is None:
+            if stats is not None:
+                stats.no_peaks += 1
             continue
         if mode == "window":
             for mz, intensity in zip(*peaks):
@@ -556,15 +627,46 @@ def _ms_level_of(run_spectrum: object) -> int | None:
         return None
 
 
-def _retention_time_of(run_spectrum: object) -> float | None:
-    """The scan's retention time in minutes.
+#: mzML time units → minutes. An unknown unit is not guessed: a wrong conversion would
+#: move the selection to a different scan, and nothing downstream could tell.
+_TIME_UNIT_TO_MINUTES = {
+    "minute": 1.0,
+    "minutes": 1.0,
+    "second": 1.0 / 60.0,
+    "seconds": 1.0 / 60.0,
+    "millisecond": 1.0 / 60000.0,
+    "milliseconds": 1.0 / 60000.0,
+    "hour": 60.0,
+    "hours": 60.0,
+}
 
-    pymzML reports seconds in ``scan_time``; the conversion is done here once so every
-    other module can assume minutes, which is what the mzML standard uses.
+
+def _retention_time_of(run_spectrum: object) -> float | None:
+    """The scan's retention time in minutes, or None when it cannot be stated.
+
+    pymzML 2.6 exposes ``scan_time`` as a ``(value, unitName)`` tuple, not as a number of
+    seconds. Its own ``scan_time_in_minutes()`` applies the unit table and is asked first;
+    the tuple form is the fallback for a scan whose unit pymzML cannot convert. An unknown
+    unit yields None rather than a best guess.
     """
 
+    as_minutes = getattr(run_spectrum, "scan_time_in_minutes", None)
+    if callable(as_minutes):
+        try:
+            return float(as_minutes())
+        except Exception:  # noqa: BLE001 - unknown unit or a scan without the element
+            pass
+
     scan_time = getattr(run_spectrum, "scan_time", None)
-    if callable(scan_time):
+    if isinstance(scan_time, (tuple, list)) and len(scan_time) >= 2:
+        try:
+            value = float(scan_time[0])
+        except (TypeError, ValueError):
+            return None
+        factor = _TIME_UNIT_TO_MINUTES.get(str(scan_time[1]).strip().lower())
+        return None if factor is None else value * factor
+
+    if callable(scan_time):  # pymzML releases that reported seconds
         try:
             return float(scan_time()) / 60.0
         except Exception:  # noqa: BLE001
@@ -573,20 +675,46 @@ def _retention_time_of(run_spectrum: object) -> float | None:
 
 
 def _peak_arrays(run_spectrum: object) -> tuple[list[float], list[float]] | None:
-    peaks = getattr(run_spectrum, "peaks", None)
-    if not peaks:
+    """The scan's peak list as ``(mz, intensity)`` lists, or None when it has no peaks.
+
+    pymzML 2.6 exposes ``peaks`` as a method that takes a peak type and returns an
+    ``(n, 2)`` array. It is called with ``"raw"``: this module reads the arrays the file
+    records and does not centroid inside the reader. The result is normalised to two
+    Python lists because the caller indexes ``peaks[0]`` / ``peaks[1]`` and zips them.
+
+    The length checks are written as ``len(rows) == 0`` rather than ``not rows``: a numpy
+    array's truth value is ambiguous (ValueError) as soon as it holds more than one
+    element, and ``peaks`` is an array in every real pymzML release.
+    """
+
+    getter = getattr(run_spectrum, "peaks", None)
+    if callable(getter):
+        try:
+            rows = getter("raw")
+        except Exception:  # noqa: BLE001 - one malformed scan must not abort the read
+            return None
+    else:
+        rows = getter
+
+    if rows is None:
         return None
+    try:
+        if len(rows) == 0:
+            return None
+    except TypeError:  # an iterator without len(); materialise it
+        rows = list(rows)
+        if not rows:
+            return None
+
     mz: list[float] = []
     intensity: list[float] = []
-    for peak in peaks:
+    for peak in rows:
         try:
             mz.append(float(peak[0]))
             intensity.append(float(peak[1]))
         except (IndexError, TypeError, ValueError):
             continue
-    if not mz:
-        return None
-    return mz, intensity
+    return (mz, intensity) if mz else None
 
 
 def _precursor_of(run_spectrum: object) -> float | None:

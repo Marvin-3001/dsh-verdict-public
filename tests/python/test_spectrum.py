@@ -8,12 +8,21 @@ while nothing downstream could tell. So each unsupported shape is asserted to be
 
 from __future__ import annotations
 
+import importlib.util
 import pathlib
 import tempfile
+import types
 import unittest
 
 from gate_core import spectrum
 from gate_core.errors import GateError
+
+try:  # the suite is run with `-t .`, where `tests` is a package
+    from tests.python import mzml_fixture
+except ImportError:  # pragma: no cover - direct execution from inside this directory
+    import mzml_fixture  # type: ignore[no-redef]
+
+_HAVE_PYMZML = importlib.util.find_spec("pymzml") is not None
 
 
 def write_bytes(suffix: str, payload: bytes) -> pathlib.Path:
@@ -165,6 +174,193 @@ class MzmlSelection(unittest.TestCase):
     def test_a_peak_csv_needs_no_retention_time(self) -> None:
         path = write_text(".csv", "mz,intensity\n100,5\n")
         self.assertEqual(spectrum.read_spectrum(path).peak_count, 1)
+
+
+_MISSING = object()
+
+
+class _FakeScan:
+    """A scan shaped like pymzML 2.6: ``scan_time`` is a tuple, ``peaks`` is a method.
+
+    Each attribute can be withheld with ``_MISSING`` so the old shapes (a callable
+    ``scan_time``, a plain ``peaks`` attribute) can be exercised too.
+    """
+
+    def __init__(self, *, scan_time: object = _MISSING, minutes: object = _MISSING,
+                 rows: object = _MISSING) -> None:
+        self._scan_time = scan_time
+        self._minutes = minutes
+        self._rows = rows
+        self.peak_types: list[str] = []
+
+    @property
+    def scan_time(self) -> object:
+        if self._scan_time is _MISSING:
+            raise AttributeError("scan_time")
+        return self._scan_time
+
+    def scan_time_in_minutes(self) -> object:
+        if self._minutes is _MISSING:
+            raise AttributeError("scan_time_in_minutes")
+        return self._minutes
+
+    def peaks(self, peak_type: str) -> object:
+        self.peak_types.append(peak_type)
+        if self._rows is _MISSING:
+            raise AttributeError("peaks")
+        return self._rows
+
+
+class _ArrayWithoutTruthValue:
+    """A numpy-like array: ``len()`` and iteration work, ``bool()`` raises.
+
+    ``peaks("raw")`` returns an ndarray, and ``if not peaks`` on one raises ValueError.
+    Reproducing that here pins the rule without requiring numpy in the test environment.
+    """
+
+    def __init__(self, rows: list[list[float]]) -> None:
+        self._rows = rows
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __bool__(self) -> bool:
+        raise ValueError("truth value of an array with more than one element is ambiguous")
+
+
+class MzmlAccessors(unittest.TestCase):
+    """The two pymzML accessors, on shapes taken from pymzML 2.6 and its predecessors.
+
+    These run without pymzML and without a file. They exist because the mzML path was
+    dead for as long as it was precisely because nothing executed these two functions.
+    """
+
+    def test_a_scan_time_tuple_is_read_in_minutes(self) -> None:
+        scan = _FakeScan(scan_time=(0.5, "minute"))
+        self.assertAlmostEqual(spectrum._retention_time_of(scan) or 0.0, 0.5)
+
+    def test_a_scan_time_in_seconds_is_converted(self) -> None:
+        scan = _FakeScan(scan_time=(30.0, "second"))
+        self.assertAlmostEqual(spectrum._retention_time_of(scan) or 0.0, 0.5)
+
+    def test_a_millisecond_scan_time_is_converted(self) -> None:
+        scan = _FakeScan(scan_time=(500.0, "millisecond"))
+        self.assertAlmostEqual(spectrum._retention_time_of(scan) or 0.0, 500 / 60000.0)
+
+    def test_an_unknown_unit_is_not_guessed(self) -> None:
+        scan = _FakeScan(scan_time=(0.5, "unicorns"))
+        self.assertIsNone(spectrum._retention_time_of(scan))
+
+    def test_a_missing_scan_time_is_none(self) -> None:
+        self.assertIsNone(spectrum._retention_time_of(_FakeScan(scan_time=(None, None))))
+        self.assertIsNone(spectrum._retention_time_of(_FakeScan()))
+
+    def test_the_library_conversion_is_preferred(self) -> None:
+        scan = _FakeScan(scan_time=(999.0, "minute"), minutes=7.5)
+        self.assertAlmostEqual(spectrum._retention_time_of(scan) or 0.0, 7.5)
+
+    def test_a_legacy_callable_scan_time_is_still_seconds(self) -> None:
+        scan = types.SimpleNamespace(scan_time=lambda: 30.0)
+        self.assertAlmostEqual(spectrum._retention_time_of(scan) or 0.0, 0.5)
+
+    def test_the_peak_method_is_called_with_a_peak_type(self) -> None:
+        scan = _FakeScan(rows=[[100.0, 5.0]])
+        spectrum._peak_arrays(scan)
+        self.assertEqual(scan.peak_types, ["raw"])
+
+    def test_peak_rows_are_normalised_to_two_lists(self) -> None:
+        got = spectrum._peak_arrays(_FakeScan(rows=[[100.0, 5.0], [200.0, 9.0]]))
+        self.assertEqual(got, ([100.0, 200.0], [5.0, 9.0]))
+        self.assertIsNotNone(got)
+        self.assertIsInstance(got[0], list)
+
+    def test_an_array_like_peak_list_is_not_truth_tested(self) -> None:
+        rows = _ArrayWithoutTruthValue([[100.0, 5.0], [200.0, 9.0]])
+        got = spectrum._peak_arrays(_FakeScan(rows=rows))
+        self.assertEqual(got, ([100.0, 200.0], [5.0, 9.0]))
+
+    def test_a_legacy_peak_attribute_is_still_read(self) -> None:
+        scan = types.SimpleNamespace(peaks=[[100.0, 5.0]])
+        self.assertEqual(spectrum._peak_arrays(scan), ([100.0], [5.0]))
+
+    def test_an_empty_peak_list_is_none(self) -> None:
+        self.assertIsNone(spectrum._peak_arrays(_FakeScan(rows=[])))
+
+    def test_a_peak_method_that_raises_is_a_missing_peak_list(self) -> None:
+        self.assertIsNone(spectrum._peak_arrays(_FakeScan(rows=_MISSING)))
+
+
+@unittest.skipUnless(_HAVE_PYMZML, "reading mzML needs pymzML")
+class MzmlFile(unittest.TestCase):
+    """The whole path against the real pymzML reader, on a generated mzML file.
+
+    Three scans: two MS1 scans four thousandths of a minute apart (for apex and window)
+    and one MS2 scan whose start time is written in seconds (for the unit conversion).
+    """
+
+    SCANS = (
+        {"rt": 0.5, "unit": "minute", "level": 1,
+         "mz": [100.0, 150.0, 200.0], "intensity": [10.0, 50.0, 30.0]},
+        {"rt": 0.504, "unit": "minute", "level": 1,
+         "mz": [100.0, 200.0, 300.0], "intensity": [5.0, 70.0, 8.0]},
+        {"rt": 30.0, "unit": "second", "level": 2,
+         "mz": [80.0, 100.0, 120.0], "intensity": [5.0, 20.0, 8.0], "precursor": 233.09},
+    )
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = mzml_fixture.write_minimal_mzml(
+            pathlib.Path(directory.name) / "minimal.mzML", self.SCANS
+        )
+
+    def test_nearest_returns_the_scan_at_that_time(self) -> None:
+        loaded = spectrum.read_mzml_spectrum(self.path, retention_time_min=0.5, ms_level=1)
+        self.assertAlmostEqual(loaded.retention_time_min or 0.0, 0.5)
+        self.assertEqual(loaded.peak_count, 3)
+        self.assertAlmostEqual(loaded.base_peak_mz or 0.0, 150.0)
+        self.assertEqual(max(loaded.intensity), 50.0)
+
+    def test_a_scan_time_in_seconds_is_selected_by_its_minute_value(self) -> None:
+        loaded = spectrum.read_mzml_spectrum(self.path, retention_time_min=0.5, ms_level=2)
+        self.assertAlmostEqual(loaded.retention_time_min or 0.0, 0.5)
+        self.assertEqual(loaded.ms_level, 2)
+        self.assertAlmostEqual(loaded.precursor_mz or 0.0, 233.09)
+
+    def test_apex_takes_the_most_intense_scan_in_the_window(self) -> None:
+        loaded = spectrum.read_mzml_spectrum(self.path, retention_time_min=0.5, mode="apex")
+        self.assertAlmostEqual(loaded.retention_time_min or 0.0, 0.504)
+        self.assertAlmostEqual(loaded.base_peak_mz or 0.0, 200.0)
+        self.assertEqual(max(loaded.intensity), 70.0)
+
+    def test_window_merges_the_scans_in_the_window(self) -> None:
+        loaded = spectrum.read_mzml_spectrum(
+            self.path, retention_time_min=0.5, mode="window", ms_level=1
+        )
+        by_mz = {round(mz, 4): intensity for mz, intensity in loaded.peaks}
+        self.assertEqual(len(by_mz), 4)
+        self.assertAlmostEqual(by_mz[100.0], 15.0)
+        self.assertAlmostEqual(by_mz[150.0], 50.0)
+        self.assertAlmostEqual(by_mz[200.0], 100.0)
+        self.assertAlmostEqual(by_mz[300.0], 8.0)
+
+    def test_a_time_outside_the_file_says_what_it_saw(self) -> None:
+        with self.assertRaises(GateError) as caught:
+            spectrum.read_mzml_spectrum(self.path, retention_time_min=99.0)
+        self.assertEqual(caught.exception.code, "NO_SPECTRUM")
+        self.assertIn("3 scan(s)", caught.exception.message)
+        self.assertIn("none fell within the window", caught.exception.message)
+
+    def test_a_level_the_file_does_not_have_is_named_as_the_reason(self) -> None:
+        """The old message blamed the retention time for what was an MS-level mismatch."""
+
+        with self.assertRaises(GateError) as caught:
+            spectrum.read_mzml_spectrum(self.path, retention_time_min=0.5, ms_level=3)
+        self.assertIn("3 at another MS level", caught.exception.message)
+        self.assertNotIn("Check the retention time", caught.exception.message)
 
 
 class SpectrumValue(unittest.TestCase):

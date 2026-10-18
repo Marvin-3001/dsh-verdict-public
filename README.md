@@ -205,7 +205,7 @@ Copy-Item .env.jev  .env      # 切回托管
 | 类型 | 要求 |
 |---|---|
 | **峰表 CSV** | 首行表头为 `mz,intensity`（也接受 `abundance` 或 `i`），每行一个峰。一份文件即一张谱 |
-| **mzML** | 标准 mzML。一份文件是整个 run，因此必须用 `retentionTimeMin` 指定要读的谱；读它需要 `pymzML` |
+| **mzML** | 标准 mzML。一份文件是整个 run，因此必须用 `retentionTimeMin` 指定要读的谱；读它需要 `pymzML`。读的是文件里记录的峰表，**不做质心化**：profile 数据请在转换时做 peak picking |
 
 `hitTable` 接受一个候选表 CSV，列名如下（多余的列会被忽略）：
 
