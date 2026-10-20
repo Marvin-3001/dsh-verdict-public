@@ -214,10 +214,14 @@ class Spectrum:
                 # isotope mismatch in the first place.
                 if self.ms_level is None and self._looks_like_product_ions(precursor_mz):
                     evidence["isotope"]["caveat"] = (
-                        "most of this peak list lies below the precursor m/z, which is the shape of a "
-                        "product-ion scan. If this is an MS2 spectrum, pass `msLevel=2`: the "
-                        "precursor isotope envelope is not measurable there, and this reading would "
-                        "be measuring fragments."
+                        "most of this peak list lies below the precursor m/z. That is the shape of a "
+                        "product-ion scan, and equally the shape of an MS1 scan whose analyte sits "
+                        "above most of the background, so the peak positions do not decide which it "
+                        "is. If the acquisition says this is MS2, pass `msLevel=2`: the precursor "
+                        "isotope envelope is not measurable there. Do not pass it on the strength of "
+                        "this shape alone - on an MS1 scan that removes the isotope evidence instead "
+                        "of correcting it. On MS1, note that the envelope is only quantitative while "
+                        "M+0 and M+1 are inside the detector's linear range."
                     )
             else:
                 evidence["isotope"] = {
@@ -234,6 +238,22 @@ class Spectrum:
             "reason": (
                 "fragment-to-structure consistency is not computed by this version; the judgement "
                 "does not rest on the fragmentation pattern"
+            ),
+        }
+        # Whether both isotope peaks sit inside the detector's linear range is recorded nowhere in
+        # the input, and an omitted axis reads exactly like a checked-and-fine one. Saturation
+        # compresses the tallest peak first; when that peak is M+0 it raises M+1/M+0 on its own,
+        # which a centroided peak list cannot distinguish from a fragment in the same window. The
+        # gap is a fact about the input, not a number this version failed to compute, so it is
+        # declared rather than measured.
+        evidence["linearity"] = {
+            "status": "not_available",
+            "reason": (
+                "the acquisition does not record the detector's linear range, so whether the "
+                "precursor peak and its M+1 satellite are both inside it is unknown. Outside "
+                "that range the M+1/M+0 ratio is not quantitative: saturation compresses the "
+                "taller peak first, and when that peak is M+0 both ratios rise together. A peak "
+                "list cannot tell that apart from a fragment in the same window"
             ),
         }
         return evidence

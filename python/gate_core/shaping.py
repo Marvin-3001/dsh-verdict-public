@@ -235,6 +235,9 @@ def evidence_dependencies(
                 "anchor_intensity_percent": (
                     round(anchor_intensity / base * 100, 3) if base > 0 else None
                 ),
+                # Percent alone cannot say whether the anchor was near the detector's ceiling;
+                # the raw counts are what a reader compares against the instrument's own range.
+                "anchor_intensity_counts": round(anchor_intensity, 1),
                 "in_reduced_view": shown,
             }
             if not shown:

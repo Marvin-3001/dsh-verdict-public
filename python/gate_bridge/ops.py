@@ -396,11 +396,25 @@ def _build_candidates(
                 candidate.isotope_observed = dict(observed)
                 attached += 1
         if attached:
+            # The counts travel with the percentage: a share of the base peak cannot say whether the
+            # peak was near the top of the detector's range, and that is the fact a reader needs to
+            # judge the ratio at all. The warning names both causes because a peak list cannot
+            # choose between them, and naming one of them was how a saturated MS1 scan came to be
+            # explained as a product-ion scan.
+            anchor_counts = (
+                f"{isotope_peak[1]:,.0f} counts"
+                if isotope_peak is not None
+                else "an unrecorded intensity"
+            )
             warnings.append(
                 f"the M+1 and M+2 intensities were read from the peak list (M+1="
-                f"{observed['m_plus_1']:.3f}, M+2={observed['m_plus_2']:.3f}), {m0_note}. "
-                "Product ions inside the M+1 and M+2 windows still inflate these values, so this "
-                "is evidence to weigh rather than a measurement."
+                f"{observed['m_plus_1']:.3f}, M+2={observed['m_plus_2']:.3f}), {m0_note} "
+                f"({anchor_counts}). Two different things raise these ratios without changing "
+                "the molecule, and a peak list cannot tell them apart: a fragment or co-eluting "
+                "ion inside the M+1/M+2 windows, and detector saturation, which compresses the "
+                "tallest peak first and, when that peak is M+0, raises both ratios together. The "
+                "acquisition does not record the detector's linear range. Treat these numbers as "
+                "evidence to weigh, not as a measurement."
             )
     elif merged:
         warnings.append(

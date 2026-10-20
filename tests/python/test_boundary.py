@@ -195,6 +195,27 @@ class Declaration(unittest.TestCase):
         self.assertTrue(isotope["in_reduced_view"])
         self.assertNotIn("caveat", isotope)
 
+    def test_the_linearity_axis_is_declared_unavailable(self) -> None:
+        """Not measured, and said so: an omitted axis reads exactly like a checked-and-fine one."""
+
+        request = dense_request(precursor_of_c5h2cl3n())
+        linearity = request.state["spectrum"]["evidence_available"]["linearity"]
+        self.assertEqual(linearity["status"], "not_available")
+        self.assertIn("linear range", linearity["reason"])
+        self.assertEqual(dependency_block(request)["linearity"], {"status": "not_available"})
+
+    def test_the_isotope_declaration_carries_the_anchor_counts(self) -> None:
+        """A share of the base peak cannot say whether the anchor sat near the detector's ceiling."""
+
+        precursor = precursor_of_c5h2cl3n()
+        scan = dense_scan(precursor)
+        anchor = spectrum_module.strongest_peak_near(
+            scan.peaks, precursor, spectrum_module.Spectrum.PEAK_MATCH_TOLERANCE
+        )
+        isotope = dependency_block(dense_request(precursor))["isotope"]
+        self.assertIsNotNone(anchor)
+        self.assertAlmostEqual(isotope["anchor_intensity_counts"], anchor[1], places=3)
+
     def test_an_available_axis_with_no_anchor_is_not_silently_omitted(self) -> None:
         """A missing declaration and an unmeasurable axis must not look the same."""
 
@@ -239,6 +260,19 @@ class Checker(unittest.TestCase):
         self.assertEqual(report.verdict, boundary.VERDICT_PASS, boundary.render(report))
         self.assertEqual(report.counted()[boundary.VERDICT_FAIL], 0)
         self.assertEqual(report.counted()[boundary.VERDICT_WARN], 0)
+
+    def test_a_fourth_axis_that_was_not_measured_is_not_a_violation(self) -> None:
+        """A declared gap is a status, not a finding: R6 reports it without failing the run."""
+
+        report = self.check(snapshot={"candidate_count": len(self.state["candidate_set"])})
+        linearity = [
+            finding
+            for finding in self.rules(report, "R6_evidence_status")
+            if finding.subject == "linearity"
+        ]
+        self.assertTrue(linearity, "R6 must say something about every axis")
+        self.assertEqual(linearity[0].verdict, boundary.VERDICT_PASS)
+        self.assertIn("not_available", linearity[0].detail)
 
     def test_a_state_without_the_declaration_is_unverifiable_not_passing(self) -> None:
         """A pre-declaration archive. Calling this a failure would invent an intent it lacks."""

@@ -88,6 +88,49 @@ class UnsetLevelAmbiguity(unittest.TestCase):
         evidence = ms2().evidence_availability(precision_ppm=10.0, precursor_mz=144.982)
         self.assertNotIn("caveat", evidence["isotope"])
 
+    def test_the_caveat_does_not_claim_the_shape_decides_the_level(self) -> None:
+        """A dense MS1 scan of a small molecule has the same shape, so the caveat must not decide.
+
+        The peak positions say where the analyte sits in the scan's m/z range, not whether the
+        scan is MS2. Saying otherwise is how an MS1 peak CSV above ~m/z 500 came to be told it
+        was a product-ion scan - and the advice that followed removes the isotope axis.
+        """
+
+        undeclared = spectrum.Spectrum(
+            mz=[62.93, 103.96, 144.98], intensity=[159.0, 100.0, 20.9]
+        )
+        caveat = undeclared.evidence_availability(precision_ppm=10.0, precursor_mz=144.982)[
+            "isotope"
+        ]["caveat"]
+        self.assertIn("do not decide", str(caveat))
+        self.assertIn("linear range", str(caveat))
+        self.assertIn("removes the isotope evidence", str(caveat))
+
+
+class LinearityIsDeclaredNotMeasured(unittest.TestCase):
+    """The detector's linear range is not recorded in the input, so it is declared, not measured.
+
+    Outside that range M+1/M+0 is not quantitative: saturation compresses the tallest peak
+    first, and when that peak is M+0 both ratios rise together. A peak list cannot tell that
+    apart from a fragment in the same window, which is why the fix names both causes instead of
+    choosing one - and why this axis exists on every input, not only on the ambiguous ones.
+    """
+
+    def test_every_evidence_map_declares_linearity_unavailable(self) -> None:
+        cases = (
+            ("ms1", ms1(), 200.100),
+            ("ms2", ms2(), 144.982),
+            ("unknown-level", spectrum.Spectrum(mz=[100.0], intensity=[1.0]), None),
+        )
+        for name, scan, precursor in cases:
+            with self.subTest(name=name):
+                entry = scan.evidence_availability(precision_ppm=10.0, precursor_mz=precursor)[
+                    "linearity"
+                ]
+                self.assertEqual(entry["status"], "not_available")
+                self.assertTrue(str(entry["reason"]).strip())
+                self.assertIn("linear range", str(entry["reason"]))
+
 
 class MassAvailability(unittest.TestCase):
     def test_mass_needs_an_accuracy(self) -> None:

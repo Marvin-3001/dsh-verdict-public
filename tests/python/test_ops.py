@@ -156,6 +156,37 @@ class RunArtifacts(unittest.TestCase):
             for reason in distribution:
                 self.assertIn(reason, markdown)
 
+    def test_the_isotope_warning_names_both_causes_and_the_anchor_counts(self) -> None:
+        """The warning is what the archived report quotes, so it must not name one cause.
+
+        A share of the base peak cannot say whether the anchor sat near the detector's ceiling;
+        the raw counts are the fact a reader compares against the instrument's own range. Both
+        causes are named because a peak list cannot choose between them, and choosing one was
+        how a saturated MS1 scan came to be explained as a product-ion scan.
+        """
+
+        with tempfile.TemporaryDirectory() as raw_directory:
+            result = self.run_gate(pathlib.Path(raw_directory))
+            warning = next(
+                item for item in result["warnings"] if "M+1 and M+2 intensities" in item
+            )
+            self.assertIn("fragment", warning)
+            self.assertIn("saturation", warning)
+            self.assertIn("counts", warning)
+
+            state = json.loads(
+                pathlib.Path(result["paths"]["state_p1"]).read_text(encoding="utf-8")
+            )
+            isotope = state["spectrum"][shaping.EVIDENCE_DEPENDENCIES_KEY]["isotope"]
+            self.assertAlmostEqual(isotope["anchor_intensity_counts"], 100.0, places=3)
+
+    def test_the_report_repeats_the_two_cause_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            result = self.run_gate(pathlib.Path(raw_directory))
+            markdown = pathlib.Path(result["paths"]["report"]).read_text(encoding="utf-8")
+            self.assertIn("saturation", markdown)
+            self.assertIn("linear range", markdown)
+
     def test_one_failed_request_is_reported_as_unjudged_and_counted(self) -> None:
         """A failure to judge is a result, not an exception — and every failure is recorded."""
 
