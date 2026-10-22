@@ -505,7 +505,14 @@ def derivation_record(
 
     if not stats:
         return None
-    listed = sum(1 for candidate in candidates if candidate.source == SOURCE_ENUMERATED)
+    # The source's own count, not the surviving-set count: the enumeration produced these, and
+    # `maxCandidatesTotal` may cut the set afterwards (that cut is declared separately, so the
+    # two numbers add up). Falling back to counting the list keeps this usable for a caller that
+    # passes stats without the field.
+    counted = stats.get("candidates_from_source")
+    listed = counted if isinstance(counted, int) else sum(
+        1 for candidate in candidates if candidate.source == SOURCE_ENUMERATED
+    )
     derivation: dict[str, object] = {
         "source": SOURCE_ENUMERATED,
         "precursor_mz": round(float(precursor), 4) if precursor is not None else None,
@@ -518,8 +525,8 @@ def derivation_record(
         "note": (
             "the candidate_set lists every composition inside the tolerance that passed the "
             "filters above; a composition outside the element bounds or the RDBE window is not "
-            "in it. `candidates_from_source` counts the enumeration source before any "
-            "per-request slicing"
+            "in it. `candidates_from_source` counts what the enumeration produced before "
+            "`maxCandidatesTotal` and before any per-request slicing"
         ),
     }
     inside = stats.get("compositions_in_window")

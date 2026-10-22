@@ -172,6 +172,9 @@ class EnumeratedArchive(unittest.TestCase):
             self.assertEqual(snapshot["enumeration"]["dropped_by_rdbe_window"], 89)
             self.assertEqual(snapshot["enumeration"]["candidates_from_source"], 19)
             self.assertIn("combinations_visited", snapshot["enumeration"])
+            # A5: the visit count is a fact about the walk order, so the order is recorded
+            # beside it — otherwise two archives of the same input cannot be compared.
+            self.assertTrue(snapshot["enumeration"]["element_order"].startswith("I,"))
 
     def test_the_archived_warning_says_what_the_set_is(self) -> None:
         """`19 within 5 ppm` reads as `19 compositions exist`. The report must not say that."""

@@ -285,6 +285,24 @@ class BoundsAndDerivation(unittest.TestCase):
             candidates.derivation_record(None, precursor=195.0885, candidates=[])
         )
 
+    def test_225_now_enumerates_and_254_still_refuses(self) -> None:
+        """A5 moved the reachable mass; both sides of the new boundary are pinned.
+
+        The boundary is stated on the **neutral** mass (252 finishes, 254 does not), and a caller
+        passes a **precursor** m/z, so the refusing case is ``254 + 1.007276 = 255.0073``. Mixing
+        the two is exactly the kind of off-by-a-proton that this plugin refuses everywhere else.
+
+        The count at 225 is 196, not the 195 measured at the rounded neutral mass 223.99272: the
+        plugin derives the neutral from ``precursorMz`` exactly (223.99272353337902), and a
+        difference of 3.5e-6 Da moves one composition across the window edge.
+        """
+
+        found = candidates.enumerate_candidates(225.0, 5.0)
+        self.assertEqual(len(found), 196)
+        with self.assertRaises(GateError) as caught:
+            candidates.enumerate_candidates(255.0073, 5.0)
+        self.assertEqual(caught.exception.code, "BUDGET_EXCEEDED")
+
 
 class Merging(unittest.TestCase):
     def test_structural_isomers_are_both_kept(self) -> None:

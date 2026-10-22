@@ -148,6 +148,16 @@ DOUBLE_SUBSTITUTION_ELEMENTS = ("Cl", "Br")
 #: turning into a search that runs for minutes.
 MAX_DECLARED_COUNT = 10_000
 
+#: How far past the window the mass budget is allowed to run before a branch is cut, in daltons.
+#:
+#: The walk accumulates mass in element order, and floating-point addition is not associative, so
+#: the same composition can weigh up to ~1e-13 Da apart depending on the order its elements were
+#: added in. Without a margin, a branch whose *accumulated* mass overshot the edge by 1e-13 would
+#: be pruned even though the composition's canonical mass (recomputed from the formula) is inside
+#: the window — which would make membership a function of the walk order. The margin is 1e-9 Da:
+#: four orders of magnitude above that noise and five below the narrowest useful window.
+PRUNE_SLACK = 1e-9
+
 
 class EnumerationBudgetExceeded(ValueError):
     """The composition walk hit its visit budget before it could finish.
@@ -681,6 +691,14 @@ def enumerate_formulas(
     budget, so it never explores a vector that cannot fit. Every surviving candidate
     already carries its RDBE and theoretical isotope pattern.
 
+    **The walk order is a cost, not a result.** With no ``elements`` given, elements are
+    visited heaviest first: that keeps the branching small near the root and pushes the wide
+    ranges (C, H) to the deepest level, where the mass ceiling has already pruned most
+    branches. On the default table at 5 ppm this is worth a factor of ~3 in visited nodes
+    (194 Da: 2.30 M → 0.74 M). Which leaves exist does not depend on the order, and the mass
+    recorded on a candidate is recomputed from its formula rather than accumulated along the
+    walk, so two orders produce **bit-identical** candidates.
+
     Args:
         neutral_mass: the target neutral monoisotopic mass, in daltons.
         tolerance_ppm: the half-width of the accepted window, in ppm. This is the
@@ -688,8 +706,9 @@ def enumerate_formulas(
             unit-resolution mass is meaningless because the window then admits
             hundreds of compositions.
         bounds: per-element ``(min, max)`` counts. Defaults to :data:`DEFAULT_BOUNDS`.
-        elements: which elements to consider, in a fixed order. Defaults to the keys
-            of ``bounds``.
+        elements: which elements to consider, in a fixed order. Defaults to the bounded
+            elements, heaviest first; passing it fixes the order, which changes only the
+            cost of the walk.
         require_integer_rdbe: keep only compositions whose RDBE is (near) a whole
             number, which is true of closed-shell neutrals.
         rdbe_min, rdbe_max: the accepted RDBE window.
@@ -697,8 +716,9 @@ def enumerate_formulas(
         stats: optional mapping filled in with the counters of this walk:
             ``combinations_visited``, ``max_combinations``, ``compositions_in_window``
             (before any chemistry filter), ``dropped_by_rdbe_window``,
-            ``dropped_by_integer_rdbe``, ``kept`` and ``rdbe_window``. Diagnostic only:
-            nothing reads it back, and it is left untouched when the walk raises.
+            ``dropped_by_integer_rdbe``, ``kept``, ``rdbe_window`` and ``element_order``.
+            Diagnostic only: nothing reads it back, and it is left untouched when the walk
+            raises.
 
     Returns:
         Candidates sorted by absolute mass error, ascending.
@@ -723,10 +743,21 @@ def enumerate_formulas(
     # nor change one — but the walk still visits a node for it at every level, and with twelve
     # elements that overhead is a factor of several. Dropping it is exact, not an approximation,
     # and it is what makes `(0, 0)` mean "exclude this element" in cost as well as in chemistry.
+    #
+    # The order decides *how much of the tree is walked*, never which leaves exist: a leaf is
+    # accepted or rejected by its own composition. Elements are therefore visited **heaviest
+    # first**, which puts the narrow ranges (I 0-3, Br 0-4, Cl 0-6 …) near the root and pushes
+    # the wide ones (C 61 values, H 121 values) to the deepest level, where the mass ceiling has
+    # already removed most branches. Measured on the default table at 5 ppm: 2.30 M → 0.74 M
+    # nodes at 194 Da, 5.83 M → 2.05 M at 224 Da. A caller that passes ``elements`` keeps its
+    # own order: there the order is part of the request, not an optimisation.
     order = (
         list(elements)
         if elements is not None
-        else [symbol for symbol in limits if limits[symbol][1] > 0]
+        else sorted(
+            (symbol for symbol in limits if limits[symbol][1] > 0),
+            key=lambda symbol: -ISOTOPES[symbol][0][0],
+        )
     )
     for symbol in order:
         if symbol not in limits:
@@ -737,6 +768,9 @@ def enumerate_formulas(
     window = neutral_mass * tolerance_ppm * 1e-6
     low_mass = neutral_mass - window
     high_mass = neutral_mass + window
+    #: The pruning ceiling, computed once: the walk adds a node per comparison, so the margin is
+    #: folded in here rather than added on every visit.
+    high_limit = high_mass + PRUNE_SLACK
 
     #: Monoisotopic mass per element, used for the mass-budget pruning.
     monoisotopic = {symbol: ISOTOPES[symbol][0][0] for symbol in order}
@@ -770,13 +804,25 @@ def enumerate_formulas(
                 tolerance_ppm=tolerance_ppm,
                 max_combinations=max_combinations,
             )
-        if mass > high_mass:
+        if mass > high_limit:
             return
         if index == len(order):
-            if mass < low_mass:
+            # Cheap rejection first: most complete vectors are far below the window, and building
+            # a Formula for each of them cost more than the walk itself. The margin on this side
+            # matches the one above, so a leaf whose accumulated mass is a hair under the edge is
+            # still examined against its canonical mass.
+            if mass < low_mass - PRUNE_SLACK:
+                return
+            species = Formula(tuple(sorted(counts.items())))
+            # The mass is recomputed from the formula, in the formula's own (alphabetical) order,
+            # rather than taken from the running total. The running total depends on the order in
+            # which the elements were added — floating-point addition is not associative — so
+            # taking it would make the recorded number, and membership at the very edge, a
+            # function of the walk order. Recomputed, both are a function of the composition.
+            exact_mass = monoisotopic_mass(species)
+            if exact_mass < low_mass or exact_mass > high_mass:
                 return
             in_window += 1
-            species = Formula(tuple(sorted(counts.items())))
             value = rdbe(species)
             if value < rdbe_min or value > rdbe_max:
                 dropped_rdbe += 1
@@ -789,7 +835,7 @@ def enumerate_formulas(
             results.append(
                 EnumeratedFormula(
                     formula=str(species),
-                    neutral_mass=mass,
+                    neutral_mass=exact_mass,
                     rdbe=value,
                     isotope=pattern,
                     mass_error_ppm_by_adduct={},
@@ -802,7 +848,10 @@ def enumerate_formulas(
         element_mass = monoisotopic[symbol]
         for count in range(low, high + 1):
             next_mass = mass + element_mass * count
-            if next_mass > high_mass:
+            # The margin keeps the branch alive a little past the edge: the leaf decides with the
+            # canonical mass, so cutting here on the accumulated one would let the walk order
+            # decide membership. See PRUNE_SLACK.
+            if next_mass > high_mass + PRUNE_SLACK:
                 break
             if count > 0:
                 counts[symbol] = count
@@ -830,6 +879,9 @@ def enumerate_formulas(
                 "dropped_by_integer_rdbe": dropped_integer,
                 "kept": kept,
                 "rdbe_window": [float(rdbe_min), float(rdbe_max)],
+                # The visit count is a fact about *this* order, so record the order beside it:
+                # without it the same input's count cannot be compared across versions.
+                "element_order": list(order),
             }
         )
 
@@ -916,6 +968,7 @@ def enumerate_from_precursor(
         if frames:
             stats["max_combinations"] = frames[0].get("max_combinations")
             stats["rdbe_window"] = frames[0].get("rdbe_window")
+            stats["element_order"] = frames[0].get("element_order")
         if len(frames) == 1:
             for key in (
                 "compositions_in_window",

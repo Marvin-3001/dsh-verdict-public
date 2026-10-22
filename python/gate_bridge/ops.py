@@ -339,8 +339,8 @@ def _build_candidates(
         if isinstance(inside, int) and isinstance(dropped_by_rdbe, int):
             warnings.append(
                 f"{len(enumerated)} of {inside} composition(s) inside {precision_ppm} ppm of "
-                f"precursor m/z {float(precursor):.4f} are listed; the other {dropped_by_rdbe} "
-                "were excluded because their RDBE falls outside "
+                f"precursor m/z {float(precursor):.4f} survived the filter; the other "
+                f"{dropped_by_rdbe} were excluded because their RDBE falls outside "
                 f"{enumeration_stats.get('rdbe_window')}. The element ranges searched were "
                 f"{enumeration_stats.get('element_bounds')}. Mass errors are computed against "
                 f"the {adduct} ion."
@@ -521,6 +521,7 @@ def _enumeration_snapshot(
         "candidates_from_source": listed,
         "combinations_visited": enumeration.get("combinations_visited"),
         "max_combinations": enumeration.get("max_combinations"),
+        "element_order": _scalar(enumeration.get("element_order")),
         "counts_withheld": enumeration.get("counts_withheld"),
     }
     # A key whose value is unknown is left out rather than recorded as null: the snapshot is

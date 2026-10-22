@@ -513,6 +513,77 @@ class Enumeration(unittest.TestCase):
         self.assertLessEqual(zero_stats["combinations_visited"], 5_000_000)
         self.assertIn("C21H34O6", [candidate.formula for candidate in zero_found])
 
+    def test_the_walk_order_changes_the_cost_not_the_result(self) -> None:
+        """A5: two element orders, one window — bit-identical candidates.
+
+        ``assertEqual`` on the floats, not ``assertAlmostEqual``: the point of recomputing the
+        leaf mass from the formula is that the recorded numbers stop depending on the order the
+        elements were added in. A tolerance here would hide exactly the defect this pins.
+        """
+
+        old_order = list(chemistry.DEFAULT_BOUNDS)
+        new_order = sorted(
+            chemistry.DEFAULT_BOUNDS, key=lambda symbol: -chemistry.ISOTOPES[symbol][0][0]
+        )
+        for target in (194.0812235, 223.99272):
+            with self.subTest(target=target):
+                old = {
+                    candidate.formula: candidate
+                    for candidate in chemistry.enumerate_formulas(
+                        target, 5.0, elements=old_order, max_combinations=50_000_000
+                    )
+                }
+                new = {
+                    candidate.formula: candidate
+                    for candidate in chemistry.enumerate_formulas(target, 5.0, elements=new_order)
+                }
+                self.assertEqual(set(old), set(new))
+                for formula, candidate in old.items():
+                    other = new[formula]
+                    self.assertEqual(candidate.neutral_mass, other.neutral_mass)
+                    self.assertEqual(candidate.rdbe, other.rdbe)
+                    self.assertEqual(candidate.isotope.m_plus_1, other.isotope.m_plus_1)
+                    self.assertEqual(candidate.isotope.m_plus_2, other.isotope.m_plus_2)
+
+    def test_the_heavier_first_order_reaches_past_the_old_boundary(self) -> None:
+        """The default order refused at 224 Da; the new one finishes, and still stops at 254."""
+
+        found = chemistry.enumerate_formulas(223.99272, 5.0)
+        self.assertEqual(len(found), 195)
+        self.assertEqual(len(chemistry.enumerate_formulas(252.0, 5.0)), 362)
+        with self.assertRaises(chemistry.EnumerationBudgetExceeded):
+            chemistry.enumerate_formulas(254.0, 5.0)
+
+    def test_the_visit_counts_are_the_measured_ones(self) -> None:
+        """Pin the cost: a different order or a lost prune shows up here first."""
+
+        first: dict = {}
+        second: dict = {}
+        chemistry.enumerate_formulas(194.0812235, 5.0, stats=first)
+        chemistry.enumerate_formulas(223.99272, 5.0, stats=second)
+        self.assertEqual(first["combinations_visited"], 743_487)
+        self.assertEqual(second["combinations_visited"], 2_047_622)
+        self.assertEqual(first["element_order"][0], "I", "heavy atoms must be visited first")
+        self.assertEqual(len(first["element_order"]), len(chemistry.DEFAULT_BOUNDS))
+
+    def test_a_leaf_mass_is_recomputed_from_its_formula(self) -> None:
+        """The recorded mass must be the formula's, not the running total's.
+
+        Before A5 the two differed by up to ~6e-14 Da, and the running total moved with the
+        walk order. They are now the same number, so a reader who re-derives the mass from the
+        formula string gets the value in the archive.
+        """
+
+        found = chemistry.enumerate_formulas(194.0812235, 5.0)
+        for candidate in found:
+            self.assertEqual(candidate.neutral_mass, chemistry.monoisotopic_mass(candidate.formula))
+
+    def test_the_prune_slack_is_far_above_float_noise(self) -> None:
+        """The margin that keeps membership a function of the composition, not of the order."""
+
+        self.assertGreaterEqual(chemistry.PRUNE_SLACK, 1e-12)
+        self.assertLess(chemistry.PRUNE_SLACK, 1e-6)
+
     def test_candidates_carry_their_computed_numbers(self) -> None:
         target = chemistry.monoisotopic_mass("C6H6")
         found = chemistry.enumerate_formulas(target, 1.0, elements=["C", "H"])

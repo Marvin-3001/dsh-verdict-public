@@ -691,8 +691,8 @@ def check_candidate_provenance(state: dict[str, object]) -> list[Finding]:
                 verdict=VERDICT_PASS,
                 subject="candidates_from_source",
                 detail=(
-                    f"{listed} candidate(s) from the enumeration, {len(enumerated)} of them in "
-                    "this state"
+                    f"the enumeration produced {listed} candidate(s); this state lists "
+                    f"{len(enumerated)} of them"
                 ),
             )
         )
