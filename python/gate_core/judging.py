@@ -26,6 +26,7 @@ from typing import Sequence
 from . import shaping
 from .candidates import Candidate
 from .jev import JevAnswer, JevResponse
+from .rounding import rounded
 
 #: Per-candidate status values. These reach the archive and the report.
 STATUS_JUDGED = "judged"
@@ -206,7 +207,7 @@ class GateResult:
 
 
 def _round(value: float | None, places: int) -> float | None:
-    return None if value is None else round(value, places)
+    return None if value is None else rounded(value, places)
 
 
 def unjudged_result(

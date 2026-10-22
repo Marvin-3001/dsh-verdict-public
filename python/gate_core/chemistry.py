@@ -31,6 +31,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Sequence
 
+from .rounding import rounded
+
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
@@ -88,14 +90,24 @@ HILL_SECOND = "H"
 #: This is a list of *hypotheses*, not a decision: which one applies is exactly
 #: what the judgement is asked about, so all of them are offered.
 ADDUCTS: tuple[tuple[str, float, int], ...] = (
-    #: A radical cation: what EI produces. Without this an EI acquisition cannot state its own
-    #: ion, and every candidate's mass error is offset by a proton - 1.007 Da, which at m/z 78 is
-    #: about 12900 ppm, so nothing could ever pass and the reason reported would be wrong.
-    ("[M]+", 0.0, 1),
+    #: A radical cation: what EI produces, which is the neutral molecule less one electron.
+    #: Without this an EI acquisition cannot state its own ion, and every candidate's mass
+    #: error is offset by a proton - 1.007 Da, which at m/z 78 is about 12900 ppm, so nothing
+    #: could ever pass and the reason reported would be wrong.
+    ("[M]+", -ELECTRON_MASS, 1),
     ("[M+H]+", PROTON_MASS, 1),
     ("[M+Na]+", 22.98976928 - ELECTRON_MASS, 1),
-    ("[M+NH4]+", 18.033823 + PROTON_MASS, 1),
+    #: NH4+ is N + 4H less one electron. Computed from :data:`ISOTOPES` so that it stays
+    #: consistent with :func:`monoisotopic_mass`, which sums the same table: recovering a
+    #: formula's neutral mass from its ammonium adduct is then exact rather than nearly so.
+    (
+        "[M+NH4]+",
+        ISOTOPES["N"][0][0] + 4 * ISOTOPES["H"][0][0] - ELECTRON_MASS,
+        1,
+    ),
     ("[M+K]+", 38.96370649 - ELECTRON_MASS, 1),
+    #: Deprotonation. The ion keeps the electron the departed proton did not take, so the
+    #: shift is the proton's mass and not a hydrogen atom's.
     ("[M-H]-", -PROTON_MASS, -1),
 )
 
@@ -535,11 +547,11 @@ class EnumeratedFormula:
 
         return {
             "formula": self.formula,
-            "neutral_mass": round(self.neutral_mass, _MASS_DIGITS),
-            "rdbe": round(self.rdbe, 2),
+            "neutral_mass": rounded(self.neutral_mass, _MASS_DIGITS),
+            "rdbe": rounded(self.rdbe, 2),
             "isotope_theory": self.isotope.as_observed_ratios(),
             "mass_error_ppm_by_adduct": {
-                label: round(value, 2)
+                label: rounded(value, 2)
                 for label, value in self.mass_error_ppm_by_adduct.items()
             },
         }

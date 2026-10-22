@@ -248,7 +248,7 @@ gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
 | `hitTable` | 候选来源 A：候选表 CSV。省略则运行候选来源 B（枚举） |
 | `precisionPpm` | 质量精度，ppm。枚举源必需；只用 `hitTable` 时可选（不设则不算质量误差、不问质量问题） |
 | `precursorMz` | 母离子 m/z，用于计算质量误差。**不从峰表推断**：分子离子无法从峰表可靠识别，错误的参考质量会让一个未被测量的证据驱动一次拒绝 |
-| `adduct` | `precursorMz` 对应哪个离子，默认 `[M+H]+`。质量误差只按这**一个**加合物计算并记录；枚举源则固定只枚举 `[M+H]+` |
+| `adduct` | `precursorMz` 对应哪个离子，默认 `[M+H]+`；可取 `[M]+`、`[M+H]+`、`[M+Na]+`、`[M+NH4]+`、`[M+K]+`、`[M-H]-`。质量误差只按这**一个**加合物计算并记录。**两个候选来源都跟它走**：枚举源按它把母离子换算成中性质量，所以换加合物 = 换一整套候选 |
 | `enumerateCandidates` | 强制（`true`）或禁止（`false`）枚举源。默认只在未提供 `hitTable` 时运行 |
 | `requireIntegerRdbe` | 只保留 RDBE 为整数的枚举候选（闭壳中性分子）。自由基离子应关闭 |
 | `retentionTimeMin` `msLevel` `mode` `windowMin` `mergeTolerance` | mzML 选谱参数；`nearest` / `apex` / `window` 三种模式的含义见参数说明 |

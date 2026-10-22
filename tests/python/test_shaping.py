@@ -8,6 +8,7 @@ reshaped.
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from gate_core import candidates, chemistry, shaping
@@ -297,6 +298,42 @@ class Slicing(unittest.TestCase):
     def test_one_slice_when_the_set_fits(self) -> None:
         found = make_candidates()[:2]
         self.assertEqual(len(shaping.split_candidates(found, 10)), 1)
+
+
+class NegativeZero(unittest.TestCase):
+    """A near-exact match must not put ``-0.0`` into the request.
+
+    JSON has one zero: ``-0.0`` serialises as ``0``, so a payload carrying one is not
+    lossless and the tool layer rejects the whole call. A candidate whose mass error is
+    -0.001 ppm rounds to ``-0.0``, and an exact match is the case a gate should handle best.
+    """
+
+    def test_a_near_exact_match_serialises_as_zero_not_negative_zero(self) -> None:
+        candidate = candidates.Candidate(
+            candidate_id="cand_001",
+            source=candidates.SOURCE_ENUMERATED,
+            label="C8H10N4O2",
+            formula="C8H10N4O2",
+            neutral_mass=194.080375584,
+            mass_error_ppm=-1e-9,
+            rdbe=-1e-12,
+            mass_error_ppm_by_adduct={"[M+H]+": -1e-9},
+        )
+        request = shaping.build_request(
+            peaks=PEAKS,
+            candidates=[candidate],
+            spectrum_facts={"peak_count": len(PEAKS)},
+            precision_ppm=5.0,
+            max_peaks=3,
+        )
+        state = request.state
+        self.assertNotIn("-0.0", json.dumps(state))
+        self.assertNotIn("-0.0", json.dumps(request.questions))
+        listed = state["candidate_set"][0]
+        self.assertEqual(listed["mass_error_ppm"], 0.0)
+        self.assertEqual(listed["mass_error_ppm_by_adduct"]["[M+H]+"], 0.0)
+        self.assertEqual(listed["rdbe"], 0.0)
+        self.assertIn("0.0 ppm", request.questions["mass_error_acceptable__cand_001"]["instructions"])
 
 
 if __name__ == "__main__":

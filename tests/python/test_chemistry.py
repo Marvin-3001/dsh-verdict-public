@@ -514,5 +514,60 @@ class EnumerationFromPrecursor(unittest.TestCase):
         self.assertIn("ppm", str(caught.exception))
 
 
+class AdductTable(unittest.TestCase):
+    """Every adduct shift is pinned against its own derivation.
+
+    These shifts are facts, and a wrong one moves every mass error in a run while nothing
+    else fails: the table is used, never checked. One shift that is a whole proton too
+    heavy puts every candidate of that run ~5000 ppm away from its true mass error, which
+    reads as a confident rejection rather than as a bug.
+    """
+
+    def _derivations(self) -> dict[str, float]:
+        electron = chemistry.ELECTRON_MASS
+        hydrogen = chemistry.ISOTOPES["H"][0][0]
+        nitrogen = chemistry.ISOTOPES["N"][0][0]
+        return {
+            "[M]+": -electron,
+            "[M+H]+": chemistry.PROTON_MASS,
+            "[M+Na]+": 22.98976928 - electron,
+            "[M+NH4]+": nitrogen + 4 * hydrogen - electron,
+            "[M+K]+": 38.96370649 - electron,
+            "[M-H]-": -chemistry.PROTON_MASS,
+        }
+
+    def _shifts(self) -> dict[str, float]:
+        return {label: shift for label, shift, _charge in chemistry.ADDUCTS}
+
+    def test_every_shift_matches_its_derivation(self) -> None:
+        shifts = self._shifts()
+        for label, expected in self._derivations().items():
+            self.assertIn(label, shifts)
+            self.assertAlmostEqual(shifts[label], expected, places=9, msg=label)
+
+    def test_every_shift_round_trips_to_the_neutral_mass(self) -> None:
+        neutral = chemistry.monoisotopic_mass("C8H10N4O2")
+        for label, shift in self._shifts().items():
+            recovered = chemistry.neutral_mass_from_precursor(neutral + shift, label)
+            self.assertAlmostEqual(recovered, neutral, places=6, msg=label)
+            self.assertAlmostEqual(
+                chemistry.mass_error_ppm(neutral, recovered), 0.0, places=6, msg=label
+            )
+
+    def test_the_ammonium_adduct_is_nh4_and_not_nh5(self) -> None:
+        shifts = self._shifts()
+        self.assertAlmostEqual(shifts["[M+NH4]+"], 18.0338255, places=6)
+        neutral = chemistry.monoisotopic_mass("C8H10N4O2")
+        recovered = chemistry.neutral_mass_from_precursor(
+            neutral + shifts["[M+NH4]+"], "[M+NH4]+"
+        )
+        self.assertLess(abs(chemistry.mass_error_ppm(neutral, recovered)), 0.01)
+
+    def test_the_radical_cation_is_lighter_by_one_electron(self) -> None:
+        shifts = self._shifts()
+        self.assertAlmostEqual(shifts["[M]+"], -chemistry.ELECTRON_MASS, places=9)
+        self.assertLess(shifts["[M]+"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

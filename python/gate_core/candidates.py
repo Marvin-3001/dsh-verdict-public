@@ -37,6 +37,7 @@ from .errors import (
     PRECISION_REQUIRED,
     UNSUPPORTED_INPUT,
 )
+from .rounding import rounded
 
 #: Candidate source labels. These strings reach the model, the archive and the report,
 #: so they are part of the contract.
@@ -125,34 +126,34 @@ class Candidate:
         if self.library is not None:
             value["library"] = self.library
         if self.neutral_mass is not None:
-            value["neutral_mass"] = round(self.neutral_mass, 6)
+            value["neutral_mass"] = rounded(self.neutral_mass, 6)
         if self.mass_error_ppm is not None:
-            value["mass_error_ppm"] = round(self.mass_error_ppm, 2)
+            value["mass_error_ppm"] = rounded(self.mass_error_ppm, 2)
         if self.assumed_adduct is not None:
             value["assumed_adduct"] = self.assumed_adduct
         if self.rdbe is not None:
-            value["rdbe"] = round(self.rdbe, 2)
+            value["rdbe"] = rounded(self.rdbe, 2)
         if self.isotope_theory is not None:
             value["isotope_theory"] = {
-                key: round(number, 4) for key, number in self.isotope_theory.items()
+                key: rounded(number, 4) for key, number in self.isotope_theory.items()
             }
         if self.isotope_observed is not None:
             value["isotope_observed"] = {
-                key: round(number, 4) for key, number in self.isotope_observed.items()
+                key: rounded(number, 4) for key, number in self.isotope_observed.items()
             }
         if self.mass_error_ppm_by_adduct:
             value["mass_error_ppm_by_adduct"] = {
-                label: round(number, 2)
+                label: rounded(number, 2)
                 for label, number in self.mass_error_ppm_by_adduct.items()
             }
         if self.library_rank is not None:
             value["library_rank"] = self.library_rank
         if self.library_match is not None:
-            value["library_match"] = round(self.library_match, 1)
+            value["library_match"] = rounded(self.library_match, 1)
         if self.library_probability is not None:
-            value["library_probability"] = round(self.library_probability, 2)
+            value["library_probability"] = rounded(self.library_probability, 2)
         if self.library_retention_index is not None:
-            value["library_retention_index"] = round(self.library_retention_index, 1)
+            value["library_retention_index"] = rounded(self.library_retention_index, 1)
         if self.notes:
             value["notes"] = list(self.notes)
         # `reader_notes` is intentionally absent: it is written for the report's reader, and the

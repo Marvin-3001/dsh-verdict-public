@@ -24,6 +24,7 @@ from typing import Sequence
 from . import candidates as candidates_module
 from .candidates import Candidate
 from .errors import GateError, BAD_CONFIG
+from .rounding import rounded
 
 #: Rough characters per token used by the budget guard. Deliberately pessimistic for
 #: English prose and for instrument data, where one token covers about four
@@ -348,7 +349,7 @@ def build_questions(
                 "type": "noul",
                 "instructions": (
                     f"Candidate {candidate.candidate_id} has a mass error of "
-                    f"{round(candidate.mass_error_ppm, 2)} ppm, and the acquisition's stated "
+                    f"{rounded(candidate.mass_error_ppm, 2)} ppm, and the acquisition's stated "
                     f"mass accuracy is {precision_ppm} ppm. Is that error within what this "
                     "measurement context can support? The error is already computed; do not "
                     "recalculate it."
