@@ -30,8 +30,12 @@ from gate_core import spectrum as spectrum_module
 DENSE_PEAKS = 25
 
 
-def make_candidates(precursor: float) -> list[candidates.Candidate]:
-    found = candidates.enumerate_candidates(precursor, 3.0, adducts=["[M+H]+"])
+def make_candidates(
+    precursor: float, stats: dict | None = None
+) -> list[candidates.Candidate]:
+    found = candidates.enumerate_candidates(
+        precursor, 3.0, adducts=["[M+H]+"], stats=stats
+    )
     observed = {"m_plus_1": 0.02, "m_plus_2": 0.09}
     for candidate in found:
         candidate.isotope_observed = observed
@@ -59,13 +63,16 @@ def dense_request(precursor: float, max_peaks: int = 20) -> shaping.ShapedReques
     anchor = spectrum_module.strongest_peak_near(
         scan.peaks, precursor, spectrum_module.Spectrum.PEAK_MATCH_TOLERANCE
     )
+    stats: dict = {}
+    found = make_candidates(precursor, stats=stats)
     return shaping.build_request(
         peaks=scan.peaks,
-        candidates=make_candidates(precursor),
+        candidates=found,
         spectrum_facts=scan.facts(evidence),
         precision_ppm=3.0,
         max_peaks=max_peaks,
         anchor=shaping.EvidenceAnchor(precursor_mz=precursor, isotope_peak=anchor),
+        derivation=candidates.derivation_record(stats, precursor=precursor, candidates=found),
     )
 
 
@@ -98,12 +105,15 @@ def no_precursor_request(precursor: float) -> shaping.ShapedRequest:
         ms_level=1,
     )
     evidence = scan.evidence_availability(precision_ppm=None, precursor_mz=None)
+    stats: dict = {}
+    found = make_candidates(precursor, stats=stats)
     return shaping.build_request(
         peaks=scan.peaks,
-        candidates=make_candidates(precursor),
+        candidates=found,
         spectrum_facts=scan.facts(evidence),
         precision_ppm=None,
         max_peaks=20,
+        derivation=candidates.derivation_record(stats, precursor=precursor, candidates=found),
     )
 
 
@@ -603,6 +613,65 @@ class CommandLine(unittest.TestCase):
         envelope = {"id": 1, "ok": False, "error": {"code": "BAD_CONFIG", "message": "no source"}}
         with mock.patch("sys.stdin", io.StringIO(json.dumps(envelope))):
             self.assertEqual(boundary.main(["--stdin"]), 2)
+
+
+class CandidateProvenance(unittest.TestCase):
+    """R7: an enumerated candidate set must say what the enumeration searched and removed.
+
+    The rule exists because the set is a filtered view of a mass window, and a list of
+    survivors reads like the whole window. A missing block is unverifiable (the state predates
+    the block); a block that contradicts the set is a violation.
+    """
+
+    def setUp(self) -> None:
+        self.request = dense_request(precursor_of_c5h2cl3n())
+
+    def provenance(self, state: dict | None = None) -> list[boundary.Finding]:
+        return boundary.check_candidate_provenance(
+            copy.deepcopy(state if state is not None else self.request.state)
+        )
+
+    def test_the_producer_satisfies_its_own_rule(self) -> None:
+        findings = self.provenance()
+        self.assertTrue(findings, "R7 must say something about an enumerated set")
+        self.assertEqual({finding.verdict for finding in findings}, {boundary.VERDICT_PASS})
+
+    def test_a_state_written_before_the_block_is_unverifiable_not_a_violation(self) -> None:
+        state = copy.deepcopy(self.request.state)
+        del state["candidate_set_derivation"]
+        findings = self.provenance(state)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].verdict, boundary.VERDICT_WARN)
+
+    def test_a_set_larger_than_the_declared_source_is_a_violation(self) -> None:
+        state = copy.deepcopy(self.request.state)
+        state["candidate_set_derivation"]["candidates_from_source"] = 0
+        verdicts = {finding.subject: finding.verdict for finding in self.provenance(state)}
+        self.assertEqual(verdicts["candidates_from_source"], boundary.VERDICT_FAIL)
+
+    def test_a_window_smaller_than_the_set_is_a_violation(self) -> None:
+        state = copy.deepcopy(self.request.state)
+        derivation = state["candidate_set_derivation"]
+        derivation["compositions_within_window"] = max(derivation["candidates_from_source"] - 1, 0)
+        verdicts = {finding.subject: finding.verdict for finding in self.provenance(state)}
+        self.assertEqual(verdicts["compositions_within_window"], boundary.VERDICT_FAIL)
+
+    def test_a_derivation_without_the_searched_ranges_is_a_violation(self) -> None:
+        state = copy.deepcopy(self.request.state)
+        del state["candidate_set_derivation"]["element_bounds"]
+        del state["candidate_set_derivation"]["rdbe_window"]
+        verdicts = {finding.subject: finding.verdict for finding in self.provenance(state)}
+        self.assertEqual(verdicts["element_bounds"], boundary.VERDICT_FAIL)
+        self.assertEqual(verdicts["rdbe_window"], boundary.VERDICT_FAIL)
+
+    def test_a_hit_table_state_has_nothing_to_check(self) -> None:
+        """No enumeration ran, so there is no claim — silence is not a pass here."""
+
+        state = copy.deepcopy(self.request.state)
+        for entry in state["candidate_set"]:
+            entry["source"] = "nist_hit"
+        del state["candidate_set_derivation"]
+        self.assertEqual(self.provenance(state), [])
 
 
 if __name__ == "__main__":

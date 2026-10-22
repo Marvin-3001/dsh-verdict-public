@@ -77,6 +77,112 @@ def answering_judge(state: object, questions: dict, config: object) -> JevRespon
     )
 
 
+class WarningsAboutTheIon(unittest.TestCase):
+    """The model-facing sentence must say which ion the mass errors were computed against.
+
+    The state and the snapshot carry `assumed_adduct`, but the warning is what the archived
+    report quotes, and "candidate(s) were enumerated within 5 ppm" does not say what the 5 ppm
+    is relative to. A reader comparing it against a sodiated acquisition would be comparing two
+    different numbers under one name.
+    """
+
+    def shape(self, **overrides) -> dict:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            spectrum_path = pathlib.Path(raw_directory) / "peaks.csv"
+            spectrum_path.write_text(PEAKS, encoding="utf-8")
+            arguments = {
+                "source": str(spectrum_path),
+                "precursorMz": 195.0885,
+                "precisionPpm": 5.0,
+                **overrides,
+            }
+            return ops.op_shape(arguments)
+
+    def test_an_enumeration_warning_names_the_adduct(self) -> None:
+        result = self.shape(adduct="[M+Na]+")
+        joined = " ".join(result["warnings"])
+        self.assertIn("[M+Na]+", joined)
+        self.assertIn("Mass errors are computed against", joined)
+
+    def test_a_hit_table_warning_names_the_adduct(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            spectrum_path = pathlib.Path(raw_directory) / "peaks.csv"
+            spectrum_path.write_text(PEAKS, encoding="utf-8")
+            hits_path = pathlib.Path(raw_directory) / "hits.csv"
+            hits_path.write_text(hits_table(1), encoding="utf-8")
+            result = ops.op_shape(
+                {
+                    "source": str(spectrum_path),
+                    "hitTable": str(hits_path),
+                    "precursorMz": 79.0548,
+                    "adduct": "[M+K]+",
+                    "precisionPpm": 3.0,
+                }
+            )
+        joined = " ".join(result["warnings"])
+        self.assertIn("came from the NIST hit table", joined)
+        self.assertIn("[M+K]+", joined)
+
+
+class EnumeratedArchive(unittest.TestCase):
+    """An enumerated run must archive what it searched, not only what survived."""
+
+    def run_gate(self, directory: pathlib.Path) -> dict:
+        spectrum_path = directory / "peaks.csv"
+        spectrum_path.write_text(PEAKS, encoding="utf-8")
+        config = types.SimpleNamespace(model="jev-test")
+        with mock.patch.object(ops.jev, "load_config", return_value=config), mock.patch.object(
+            ops.jev, "judge", side_effect=answering_judge
+        ):
+            return ops.op_run_gate(
+                {
+                    "source": str(spectrum_path),
+                    "precursorMz": 195.0885,
+                    "precisionPpm": 5.0,
+                    "outputDir": str(directory),
+                }
+            )
+
+    def test_the_state_and_the_snapshot_both_record_the_derivation(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            result = self.run_gate(pathlib.Path(raw_directory))
+            state = json.loads(
+                pathlib.Path(result["paths"]["state_p1"]).read_text(encoding="utf-8")
+            )
+            # 19 candidates, ten per request, so each state is a slice and the derivation must
+            # describe the whole source rather than the slice in front of the reader.
+            self.assertEqual(len(state["candidate_set"]), 10)
+            derivation = state["candidate_set_derivation"]
+            self.assertEqual(derivation["compositions_within_window"], 108)
+            self.assertEqual(derivation["candidates_from_source"], 19)
+            self.assertEqual(derivation["excluded"], {"rdbe_outside_window": 89})
+            self.assertIn("C1-60", derivation["element_bounds"])
+
+            second = json.loads(
+                pathlib.Path(result["paths"]["state_p2"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(second["candidate_set"]), 9)
+            self.assertEqual(second["candidate_set_derivation"], derivation)
+
+            snapshot = json.loads(
+                pathlib.Path(result["paths"]["snapshot"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(snapshot["candidate_count"], 19)
+            self.assertEqual(snapshot["enumeration"]["compositions_in_window"], 108)
+            self.assertEqual(snapshot["enumeration"]["dropped_by_rdbe_window"], 89)
+            self.assertEqual(snapshot["enumeration"]["candidates_from_source"], 19)
+            self.assertIn("combinations_visited", snapshot["enumeration"])
+
+    def test_the_archived_warning_says_what_the_set_is(self) -> None:
+        """`19 within 5 ppm` reads as `19 compositions exist`. The report must not say that."""
+
+        with tempfile.TemporaryDirectory() as raw_directory:
+            result = self.run_gate(pathlib.Path(raw_directory))
+            markdown = pathlib.Path(result["paths"]["report"]).read_text(encoding="utf-8")
+            self.assertIn("19 of 108 composition(s)", markdown)
+            self.assertIn("RDBE", markdown)
+
+
 class RunArtifacts(unittest.TestCase):
     def run_gate(
         self,

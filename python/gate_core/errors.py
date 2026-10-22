@@ -29,6 +29,11 @@ SCHEMA_VIOLATION = "SCHEMA_VIOLATION"
 PRECISION_REQUIRED = "PRECISION_REQUIRED"
 #: No candidate survived parsing or enumeration.
 NO_CANDIDATES = "NO_CANDIDATES"
+#: The enumeration stopped at its visit budget, so nothing was established either way. This is
+#: deliberately **not** ``NO_CANDIDATES``: "the search could not finish" and "the window contains
+#: no composition" are different facts, and a reader who confuses them has a wrong answer rather
+#: than a missing one.
+BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
 #: The input file yielded no spectrum.
 NO_SPECTRUM = "NO_SPECTRUM"
 #: The input is a shape this plugin deliberately does not attempt to read.

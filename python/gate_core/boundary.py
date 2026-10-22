@@ -622,6 +622,153 @@ def check_truncation(
     ]
 
 
+def check_candidate_provenance(state: dict[str, object]) -> list[Finding]:
+    """R7: an enumerated candidate set must declare what the enumeration searched and left out.
+
+    The candidate set is a **filtered** view of a mass window, never the window itself: the
+    element bounds remove compositions the sample cannot contain and the RDBE window removes
+    compositions no neutral molecule can have. A state that lists the survivors without naming
+    the filters invites the reader — and the model — to take "19 candidates" for "19 possible
+    formulas", which is a confident answer to a question nobody measured.
+
+    A state with enumerated candidates and **no** declaration is ``warn``, not ``fail``: it was
+    written before the declaration existed, and calling that a violation would invent an intent
+    the file does not carry. A declaration that contradicts itself is a different thing — the
+    producer knew the contract.
+
+    A hit-table state has no enumeration to describe, so this rule says nothing about it. That is
+    not a pass: there is no claim here to check.
+    """
+
+    enumerated = [
+        entry for entry in _candidates(state) if entry.get("source") == "enumerated"
+    ]
+    if not enumerated:
+        return []
+
+    derivation = state.get("candidate_set_derivation")
+    if not isinstance(derivation, dict):
+        return [
+            Finding(
+                rule="R7_candidate_set_derivation",
+                verdict=VERDICT_WARN,
+                subject="candidate_set_derivation",
+                detail=(
+                    "this state lists enumerated candidates but declares nothing about the "
+                    "enumeration that produced them, so a filtered set is indistinguishable "
+                    "from the whole mass window; it predates the derivation block"
+                ),
+            )
+        ]
+
+    findings: list[Finding] = []
+    listed = derivation.get("candidates_from_source")
+    if not isinstance(listed, int):
+        findings.append(
+            Finding(
+                rule="R7_candidate_set_derivation",
+                verdict=VERDICT_FAIL,
+                subject="candidates_from_source",
+                detail="the derivation does not record how many candidates the enumeration produced",
+            )
+        )
+    elif listed < len(enumerated):
+        findings.append(
+            Finding(
+                rule="R7_candidate_set_derivation",
+                verdict=VERDICT_FAIL,
+                subject="candidates_from_source",
+                detail=(
+                    f"the enumeration is declared to have produced {listed} candidate(s), but this "
+                    f"state lists {len(enumerated)} of them"
+                ),
+            )
+        )
+    else:
+        findings.append(
+            Finding(
+                rule="R7_candidate_set_derivation",
+                verdict=VERDICT_PASS,
+                subject="candidates_from_source",
+                detail=(
+                    f"{listed} candidate(s) from the enumeration, {len(enumerated)} of them in "
+                    "this state"
+                ),
+            )
+        )
+
+    inside = derivation.get("compositions_within_window")
+    if inside is not None and not isinstance(inside, int):
+        findings.append(
+            Finding(
+                rule="R7_candidate_set_derivation",
+                verdict=VERDICT_FAIL,
+                subject="compositions_within_window",
+                detail="the declared count of compositions inside the window is not a number",
+            )
+        )
+    elif isinstance(inside, int) and isinstance(listed, int) and inside < listed:
+        findings.append(
+            Finding(
+                rule="R7_candidate_set_derivation",
+                verdict=VERDICT_FAIL,
+                subject="compositions_within_window",
+                detail=(
+                    f"the window is declared to hold {inside} composition(s) yet {listed} "
+                    "candidate(s) were produced from it"
+                ),
+            )
+        )
+
+    bounds = derivation.get("element_bounds")
+    findings.append(
+        Finding(
+            rule="R7_candidate_set_derivation",
+            verdict=VERDICT_PASS if isinstance(bounds, str) and bounds.strip() else VERDICT_FAIL,
+            subject="element_bounds",
+            detail=(
+                f"searched {bounds}" if isinstance(bounds, str) and bounds.strip() else
+                "the derivation does not name the element bounds that were searched"
+            ),
+        )
+    )
+
+    window = derivation.get("rdbe_window")
+    well_formed = isinstance(window, (list, tuple)) and len(window) == 2
+    findings.append(
+        Finding(
+            rule="R7_candidate_set_derivation",
+            verdict=VERDICT_PASS if well_formed else VERDICT_FAIL,
+            subject="rdbe_window",
+            detail=(
+                f"compositions outside {list(window)} were excluded" if well_formed else
+                "the derivation does not state the RDBE window that was applied"
+            ),
+        )
+    )
+
+    excluded = derivation.get("excluded")
+    if isinstance(excluded, dict):
+        bad = [
+            key
+            for key, value in excluded.items()
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0
+        ]
+        findings.append(
+            Finding(
+                rule="R7_candidate_set_derivation",
+                verdict=VERDICT_FAIL if bad else VERDICT_PASS,
+                subject="excluded",
+                detail=(
+                    f"exclusions are not counts: {bad}" if bad else
+                    ", ".join(f"{key}={value}" for key, value in sorted(excluded.items())) or
+                    "no composition was excluded by a filter"
+                ),
+            )
+        )
+    return findings
+
+
 def check(
     state: dict[str, object],
     *,
@@ -636,6 +783,7 @@ def check(
     report.findings.extend(check_evidence_statuses(state))
     report.findings.extend(check_dependency_closure(state))
     report.findings.extend(check_truncation(state, snapshot))
+    report.findings.extend(check_candidate_provenance(state))
     if questions is None:
         report.findings.append(
             Finding(

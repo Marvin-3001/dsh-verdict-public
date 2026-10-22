@@ -271,6 +271,7 @@ def build_state(
     adduct_hypotheses: Sequence[str],
     candidate_list: Sequence[Candidate],
     truncation: dict[str, object] | None = None,
+    derivation: dict[str, object] | None = None,
     notes: Sequence[str] = (),
     anchor: EvidenceAnchor | None = None,
 ) -> dict[str, object]:
@@ -286,6 +287,12 @@ def build_state(
     for every measurable piece of evidence, the raw item it was measured from and whether that
     item survived the reduction. A cited reading whose anchor was dropped is therefore visible
     as such instead of looking like a number nothing supports.
+
+    ``derivation`` states where the candidate set came from — the parameters the enumeration
+    searched and how many compositions each filter removed. It is part of the state rather
+    than only the snapshot because the request asks the model whether the responsible compound
+    could be **absent** from the list; without this block the only available evidence is the
+    size of the list, and a filtered set then reads as a complete one.
     """
 
     ordered = sorted(peaks, key=lambda peak: peak[1], reverse=True)[:max_peaks]
@@ -322,6 +329,8 @@ def build_state(
         state["adduct_hypotheses"] = list(adduct_hypotheses)
     if truncation is not None:
         state["candidate_set_truncation"] = truncation
+    if derivation is not None:
+        state["candidate_set_derivation"] = derivation
     if notes:
         state["notes"] = list(notes)
     return state
@@ -428,6 +437,7 @@ def build_request(
     notes: Sequence[str] = (),
     enforce_budget: bool = True,
     anchor: EvidenceAnchor | None = None,
+    derivation: dict[str, object] | None = None,
 ) -> ShapedRequest:
     """Build one request from a spectrum and a candidate set.
 
@@ -460,6 +470,7 @@ def build_request(
         truncation=truncation,
         notes=notes,
         anchor=anchor,
+        derivation=derivation,
     )
     questions, mapping = build_questions(
         candidates, precision_ppm=precision_ppm, ask_isotope=ask_isotope

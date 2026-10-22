@@ -124,6 +124,25 @@ def _precision(args: dict[str, Any]) -> float | None:
     return number
 
 
+def _bounds(args: dict[str, Any]) -> dict[str, tuple[int, int]] | None:
+    """The element bounds this call asked for, validated, or ``None`` for the defaults.
+
+    The tool layer forwards whatever the caller typed as JSON; the shape check lives here so
+    an unusable table is refused with a message naming the element and the problem, before
+    any enumeration work starts. The overlay itself is
+    :func:`gate_core.chemistry.bounds_over_defaults`, so a table that omits an element leaves
+    it at its default rather than dropping it from the search.
+    """
+
+    value = args.get("bounds")
+    if value is None:
+        return None
+    try:
+        return chemistry.bounds_over_defaults(value)
+    except ValueError as error:
+        raise GateError(BAD_CONFIG, f"bounds is not usable: {error}") from error
+
+
 def _env_file(args: dict[str, Any]) -> pathlib.Path | None:
     """The `.env` this call was told to read, or ``None`` for the plugin's own.
 
@@ -225,14 +244,17 @@ def _build_candidates(
     str,
     dict[str, dict[str, object]],
     shaping.EvidenceAnchor,
+    dict[str, object] | None,
+    dict[str, object] | None,
 ]:
     """Build the closed candidate set from whichever sources were given.
 
     Returns the candidates, warnings, a truncation record when the total limit cut the set down,
-    the adduct that was actually used, and the evidence-availability map. The caller needs all of
-    the last three: the adduct is what the mass errors mean, and the availability map says which
-    kinds of evidence could be measured at all, which belongs in the state, the snapshot and the
-    report. Any source that was named but unusable raises, rather than being skipped: a candidate
+    the adduct that was actually used, the evidence-availability map, and — when the enumeration
+    source ran — a derivation record naming the parameters it searched and the counters it
+    produced. The last one is what makes ``"19 candidates"`` readable: without it the filtered
+    set is indistinguishable from the whole mass window.
+    Any source that was named but unusable raises, rather than being skipped: a candidate
     set that is quietly smaller than the caller asked for is a judgement about a set the reader
     believes was complete.
     """
@@ -273,11 +295,22 @@ def _build_candidates(
             adduct=adduct,
         )
         groups.append(hits)
-        warnings.append(f"{len(hits)} candidate(s) came from the NIST hit table '{hit_table}'.")
+        ion_note = (
+            f" Mass errors are computed against the {adduct} ion."
+            if precursor_for_hits is not None
+            else ""
+        )
+        warnings.append(
+            f"{len(hits)} candidate(s) came from the NIST hit table '{hit_table}'.{ion_note}"
+        )
 
     precursor = args.get("precursorMz")
     if precursor is None:
         precursor = loaded.precursor_mz
+    #: The enumeration's parameters and counters, when that source ran. `None` for a hit-table
+    #: run: a library search has its own provenance (the result file), and inventing a
+    #: derivation for it would suggest a filter that never ran.
+    enumeration: dict[str, object] | None = None
     if args.get("enumerateCandidates") is True or (
         args.get("enumerateCandidates") is None and not groups
     ):
@@ -287,19 +320,39 @@ def _build_candidates(
                 "enumeration needs a precursor m/z: pass `precursorMz`, or give a spectrum "
                 "that records one, or supply a `hitTable` as the candidate source.",
             )
+        enumeration_stats: dict[str, object] = {}
         enumerated = candidates_module.enumerate_candidates(
             float(precursor),
             precision_ppm,
             adducts=[adduct],
             require_integer_rdbe=bool(args.get("requireIntegerRdbe", False)),
+            bounds=_bounds(args),
+            stats=enumeration_stats,
         )
         groups.append(enumerated)
         adduct_hypotheses = [adduct]
-        warnings.append(
-            f"{len(enumerated)} candidate(s) were enumerated from precursor m/z "
-            f"{float(precursor):.4f} within {precision_ppm} ppm under "
-            f"{len(adduct_hypotheses)} adduct hypotheses."
-        )
+        # The sentence that travels with the archive has to say what the set *is*, not just how
+        # many members it has: "19 candidate(s) were enumerated within 5 ppm" reads as "19
+        # compositions exist in that window", and it is not true.
+        inside = enumeration_stats.get("compositions_in_window")
+        dropped_by_rdbe = enumeration_stats.get("dropped_by_rdbe_window")
+        if isinstance(inside, int) and isinstance(dropped_by_rdbe, int):
+            warnings.append(
+                f"{len(enumerated)} of {inside} composition(s) inside {precision_ppm} ppm of "
+                f"precursor m/z {float(precursor):.4f} are listed; the other {dropped_by_rdbe} "
+                "were excluded because their RDBE falls outside "
+                f"{enumeration_stats.get('rdbe_window')}. The element ranges searched were "
+                f"{enumeration_stats.get('element_bounds')}. Mass errors are computed against "
+                f"the {adduct} ion."
+            )
+        else:
+            warnings.append(
+                f"{len(enumerated)} candidate(s) were enumerated from precursor m/z "
+                f"{float(precursor):.4f} within {precision_ppm} ppm under "
+                f"{len(adduct_hypotheses)} adduct hypotheses; mass errors are computed against "
+                f"the {adduct} ion."
+            )
+        enumeration = enumeration_stats
 
     if not groups:
         raise GateError(
@@ -431,7 +484,48 @@ def _build_candidates(
         shaping.EvidenceAnchor(
             precursor_mz=precursor_for_evidence, isotope_peak=isotope_peak
         ),
+        candidates_module.derivation_record(
+            enumeration, precursor=precursor, candidates=merged
+        ),
+        enumeration,
     )
+
+
+def _enumeration_snapshot(
+    enumeration: dict[str, object] | None, *, listed: int | None = None
+) -> dict[str, object] | None:
+    """The same facts, flattened for the parameter snapshot.
+
+    Flat scalars on purpose: the report prints a snapshot row per key, and a nested mapping
+    would render as an unreadable one-line dump. ``listed`` is the post-``maxCandidatesTotal``
+    count, passed in because the derivation already computed it.
+    """
+
+    if enumeration is None:
+        return None
+
+    def _scalar(value: object) -> object:
+        if isinstance(value, (list, tuple)):
+            return ", ".join(str(item) for item in value)
+        return value
+
+    facts: dict[str, object] = {
+        "adducts": _scalar(enumeration.get("adduct_hypotheses")),
+        "tolerance_ppm": enumeration.get("tolerance_ppm"),
+        "element_bounds": enumeration.get("element_bounds"),
+        "rdbe_window": _scalar(enumeration.get("rdbe_window")),
+        "require_integer_rdbe": enumeration.get("require_integer_rdbe"),
+        "compositions_in_window": enumeration.get("compositions_in_window"),
+        "dropped_by_rdbe_window": enumeration.get("dropped_by_rdbe_window"),
+        "dropped_by_integer_rdbe": enumeration.get("dropped_by_integer_rdbe"),
+        "candidates_from_source": listed,
+        "combinations_visited": enumeration.get("combinations_visited"),
+        "max_combinations": enumeration.get("max_combinations"),
+        "counts_withheld": enumeration.get("counts_withheld"),
+    }
+    # A key whose value is unknown is left out rather than recorded as null: the snapshot is
+    # read as a list of facts, and "None" in a table cell is a fact about the writer.
+    return {key: value for key, value in facts.items() if value is not None}
 
 
 def op_ping(args: dict[str, Any]) -> dict[str, Any]:
@@ -621,7 +715,7 @@ def op_shape(args: dict[str, Any]) -> dict[str, Any]:
     max_peaks = _setting_int(args, "maxPeaks", "max_peaks", 20)
     max_total = _setting_int(args, "maxCandidatesTotal", "max_candidates_total", 40)
 
-    found, warnings, truncation, adduct, evidence, anchor = _build_candidates(
+    found, warnings, truncation, adduct, evidence, anchor, derivation, _ = _build_candidates(
         args, loaded, precision_ppm=precision_ppm, max_total=max_total
     )
 
@@ -635,6 +729,7 @@ def op_shape(args: dict[str, Any]) -> dict[str, Any]:
         truncation=truncation,
         notes=loaded.warnings,
         anchor=anchor,
+        derivation=derivation,
     )
     budget = request.budget()
 
@@ -672,7 +767,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
     max_total = _setting_int(args, "maxCandidatesTotal", "max_candidates_total", 40)
     per_request = _setting_int(args, "maxCandidatesPerRequest", "max_candidates_per_request", 10)
 
-    found, warnings, truncation, adduct, evidence, anchor = _build_candidates(
+    found, warnings, truncation, adduct, evidence, anchor, derivation, enumeration = _build_candidates(
         args, loaded, precision_ppm=precision_ppm, max_total=max_total
     )
 
@@ -705,6 +800,12 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
             "plugin; the model is asked only whether a computed value is acceptable"
         ),
     }
+    enumeration_snapshot = _enumeration_snapshot(
+        enumeration,
+        listed=derivation.get("candidates_from_source") if derivation else None,
+    )
+    if enumeration_snapshot is not None:
+        snapshot["enumeration"] = enumeration_snapshot
 
     slices = shaping.split_candidates(found, per_request)
     if len(slices) > 1:
@@ -728,6 +829,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
             truncation=truncation,
             notes=loaded.warnings,
             anchor=anchor,
+            derivation=derivation,
         )
         if root is not None:
             paths = _paths(root, slice_run_id(run_id, index))

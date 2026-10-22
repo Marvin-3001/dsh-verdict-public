@@ -27,12 +27,14 @@ from __future__ import annotations
 import csv
 import pathlib
 from dataclasses import dataclass, field
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from . import chemistry
 from .errors import (
     GateError,
+    BAD_CONFIG,
     BAD_RESPONSE,
+    BUDGET_EXCEEDED,
     NO_CANDIDATES,
     PRECISION_REQUIRED,
     UNSUPPORTED_INPUT,
@@ -43,6 +45,15 @@ from .rounding import rounded
 #: so they are part of the contract.
 SOURCE_NIST_HIT = "nist_hit"
 SOURCE_ENUMERATED = "enumerated"
+
+#: The example element ranges carried by the budget refusal. It is **example, not default**:
+#: the point is that "reduce the element bounds" was advice with no executable mechanism, and
+#: a concrete map is what makes it executable. It deliberately zeroes the halogens, Si and Na,
+#: and the message says so — copying it without reading that would drop real compositions.
+BUDGET_EXAMPLE_BOUNDS = (
+    '{"C": [1, 40], "H": [0, 80], "N": [0, 8], "O": [0, 12], "P": [0, 2], "S": [0, 2], '
+    '"F": [0, 0], "Cl": [0, 0], "Br": [0, 0], "I": [0, 0], "Si": [0, 0], "Na": [0, 0]}'
+)
 
 #: The adduct a supplied precursor m/z is taken to be. Positive-mode protonation is the common
 #: case; a deployment acquiring in another mode states its own through the `adduct` argument.
@@ -344,6 +355,8 @@ def enumerate_candidates(
     adducts: Sequence[str] | None = None,
     require_integer_rdbe: bool = False,
     include_isotope_theory: bool = True,
+    bounds: Mapping[str, Sequence[float]] | None = None,
+    stats: dict[str, object] | None = None,
 ) -> list[Candidate]:
     """Derive elemental compositions from an observed precursor m/z.
 
@@ -358,10 +371,22 @@ def enumerate_candidates(
         adducts: adduct hypotheses; defaults to every adduct known.
         require_integer_rdbe: keep only closed-shell-consistent compositions.
         include_isotope_theory: compute the theoretical isotope pattern per candidate.
+        bounds: per-element ``(min, max)`` counts, **overlaid** on
+            :data:`chemistry.DEFAULT_BOUNDS` — an element left out keeps its default and
+            ``(0, 0)`` excludes it. Not a whole replacement table: a forgotten element
+            must get wider, not vanish, because a vanished element silently drops the
+            true formula.
+        stats: optional diagnostics filled in with the parameters of this enumeration
+            (tolerance, bounds, adducts, RDBE window) and its counters (how many
+            compositions were inside the window, how many each filter removed). This is
+            what makes ``"19 candidates"`` interpretable — without it a filtered set
+            reads as the whole window.
 
     Raises:
-        GateError: with ``PRECISION_REQUIRED`` when no accuracy is stated, or
-            ``NO_CANDIDATES`` when the enumeration yields nothing.
+        GateError: ``PRECISION_REQUIRED`` when no accuracy is stated;
+            ``BUDGET_EXCEEDED`` when the walk hit its visit budget (**nothing** was
+            established — this is not "no composition exists"); ``NO_CANDIDATES`` when
+            the window genuinely contains none; ``BAD_CONFIG`` for unusable bounds.
     """
 
     if precision_ppm is None:
@@ -381,26 +406,38 @@ def enumerate_candidates(
     )
 
     try:
+        effective_bounds = chemistry.bounds_over_defaults(bounds)
+    except ValueError as error:
+        raise GateError(BAD_CONFIG, str(error)) from error
+
+    try:
         enumerated = chemistry.enumerate_from_precursor(
             precursor_mz,
             precision_ppm,
             adducts=labels,
+            bounds=effective_bounds,
             require_integer_rdbe=require_integer_rdbe,
+            stats=stats,
         )
+    except chemistry.EnumerationBudgetExceeded as error:
+        # The walk stopped; **nothing** was established. Saying "no candidate" here would
+        # turn "we could not finish" into "there is nothing there" — a wrong answer instead
+        # of a missing one. So this is its own code, and the message names the one knob that
+        # actually changes the cost: the element bounds, not the tolerance.
+        raise GateError(
+            BUDGET_EXCEEDED,
+            f"enumerating within {error.tolerance_ppm} ppm of {error.neutral_mass} stopped after "
+            f"visiting more than {error.max_combinations:,} partial compositions, before the "
+            "search could finish. Nothing was established either way: this is not \"no "
+            "composition exists\". The cost is driven by the element bounds, not by the "
+            "tolerance - widening the tolerance does not help. Pass `bounds` to search a "
+            f"narrower element space, e.g. {BUDGET_EXAMPLE_BOUNDS} - that map excludes F, Cl, "
+            "Br, I, Si and Na, so keep every element the spectrum indicates. Current bounds: "
+            f"{chemistry.bounds_text(effective_bounds)}. Alternatively supply a hit table as "
+            "the candidate source.",
+        ) from error
     except ValueError as error:
-        message = str(error)
-        if "compositions" in message:
-            # The search hit its visit budget, so nothing was established either way.
-            # Reporting that as "no candidate" is the honest reading: a set that could
-            # not be enumerated is empty as far as any downstream judgement is concerned,
-            # and the message tells the caller which knob to turn.
-            raise GateError(
-                NO_CANDIDATES,
-                f"{message}. A narrow tolerance is not the problem — it is the number of "
-                "element bounds being searched. Reduce the element bounds, or supply a hit "
-                "table as the candidate source.",
-            ) from error
-        raise GateError(PRECISION_REQUIRED, message) from error
+        raise GateError(PRECISION_REQUIRED, str(error)) from error
 
     candidates: list[Candidate] = []
     for item in enumerated:
@@ -433,7 +470,72 @@ def enumerate_candidates(
             f"m/z {precursor_mz} under any adduct hypothesis. Widen `precisionPpm`, widen "
             "the element bounds, or supply a hit table as the candidate source.",
         )
+    if stats is not None:
+        # The parameters of the enumeration, next to the counters chemistry filled in. All
+        # four reach the state, the snapshot and the report, which is what turns "19
+        # candidates" into "19 of the 108 compositions inside the window".
+        stats["tolerance_ppm"] = float(precision_ppm)
+        stats["element_bounds"] = chemistry.bounds_text(effective_bounds)
+        stats["require_integer_rdbe"] = bool(require_integer_rdbe)
+        stats["candidates_from_source"] = len(candidates)
     return _assign_ids(candidates)
+
+
+def derivation_record(
+    stats: Mapping[str, object] | None,
+    *,
+    precursor: float | None,
+    candidates: Sequence["Candidate"],
+) -> dict[str, object] | None:
+    """What the enumeration searched, and what it left out, in the shape the state takes.
+
+    This is deliberately a **statement of the candidate set's provenance**, not an argument about
+    any candidate: every number was computed by code before the model saw anything, and the note
+    says only what the set is. It exists because the request asks ``candidate_set_covers``
+    ("could the responsible compound be absent?") and the state previously carried nothing that
+    could answer it — the only trace of the filter was a count of what survived.
+
+    Lives here rather than in the bridge so the tests can build a state through the same function
+    the worker uses: a fixture that hand-writes this block would drift from the producer, and a
+    rule tested against a drifting fixture is tested against nothing.
+
+    Returns ``None`` when the enumeration did not run (a hit-table run), in which case the state
+    carries no derivation block at all.
+    """
+
+    if not stats:
+        return None
+    listed = sum(1 for candidate in candidates if candidate.source == SOURCE_ENUMERATED)
+    derivation: dict[str, object] = {
+        "source": SOURCE_ENUMERATED,
+        "precursor_mz": round(float(precursor), 4) if precursor is not None else None,
+        "adducts": stats.get("adduct_hypotheses"),
+        "tolerance_ppm": stats.get("tolerance_ppm"),
+        "element_bounds": stats.get("element_bounds"),
+        "rdbe_window": stats.get("rdbe_window"),
+        "require_integer_rdbe": stats.get("require_integer_rdbe"),
+        "candidates_from_source": listed,
+        "note": (
+            "the candidate_set lists every composition inside the tolerance that passed the "
+            "filters above; a composition outside the element bounds or the RDBE window is not "
+            "in it. `candidates_from_source` counts the enumeration source before any "
+            "per-request slicing"
+        ),
+    }
+    inside = stats.get("compositions_in_window")
+    dropped_rdbe = stats.get("dropped_by_rdbe_window")
+    dropped_integer = stats.get("dropped_by_integer_rdbe")
+    if isinstance(inside, int):
+        derivation["compositions_within_window"] = inside
+        excluded: dict[str, int] = {}
+        if isinstance(dropped_rdbe, int) and dropped_rdbe:
+            excluded["rdbe_outside_window"] = dropped_rdbe
+        if isinstance(dropped_integer, int) and dropped_integer:
+            excluded["rdbe_not_a_whole_number"] = dropped_integer
+        derivation["excluded"] = excluded
+    if isinstance(stats.get("counts_withheld"), str):
+        derivation["counts_withheld"] = stats["counts_withheld"]
+    return derivation
 
 
 def merge_candidates(*groups: Iterable[Candidate], limit: int | None = None) -> tuple[list[Candidate], int]:

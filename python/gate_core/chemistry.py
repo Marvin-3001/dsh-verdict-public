@@ -143,6 +143,112 @@ DEFAULT_BOUNDS: dict[str, tuple[int, int]] = {
 #: pattern; including them in the M+2 bookkeeping is not optional.
 DOUBLE_SUBSTITUTION_ELEMENTS = ("Cl", "Br")
 
+#: Largest per-element count a caller may declare. Not a chemistry judgement: the mass budget
+#: prunes the walk anyway. It exists so that a typo (``H: [0, 100000]``) is refused instead of
+#: turning into a search that runs for minutes.
+MAX_DECLARED_COUNT = 10_000
+
+
+class EnumerationBudgetExceeded(ValueError):
+    """The composition walk hit its visit budget before it could finish.
+
+    A ``ValueError`` subclass so every existing ``except ValueError`` keeps working, but a
+    distinct type so the caller can say **"the search did not finish"** rather than *"no
+    composition exists"* — the two are different facts and only one of them is an answer.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        neutral_mass: float,
+        tolerance_ppm: float,
+        max_combinations: int,
+    ) -> None:
+        super().__init__(message)
+        self.neutral_mass = neutral_mass
+        self.tolerance_ppm = tolerance_ppm
+        self.max_combinations = max_combinations
+
+
+def bounds_over_defaults(
+    bounds: Mapping[str, Sequence[float]] | None,
+) -> dict[str, tuple[int, int]]:
+    """Overlay caller-supplied per-element counts on :data:`DEFAULT_BOUNDS`.
+
+    **Override, never replace.** :func:`enumerate_formulas` takes a whole table and replaces the
+    defaults; that is the wrong shape for a user-facing knob, because an element the caller
+    forgets to mention would then leave the search entirely — and an element missing from the
+    search silently drops the true formula, the one failure mode nothing downstream can detect.
+    Overlaying makes a forgotten element *wider* than intended instead, whose worst case is a
+    refusal that says so.
+
+    Args:
+        bounds: element symbol -> ``(min, max)`` counts. ``(0, 0)`` excludes an element.
+
+    Returns:
+        The full table: every default element, with the caller's ranges where given.
+
+    Raises:
+        ValueError: naming the element and the problem.
+    """
+
+    effective = dict(DEFAULT_BOUNDS)
+    if bounds is None:
+        return effective
+    if isinstance(bounds, (str, bytes)) or not isinstance(bounds, Mapping):
+        raise ValueError(
+            f"`bounds` must be a mapping of element symbol to (min, max), got {type(bounds).__name__}"
+        )
+    unknown = sorted(symbol for symbol in bounds if symbol not in DEFAULT_BOUNDS)
+    if unknown:
+        raise ValueError(
+            f"`bounds` names element(s) this enumeration does not consider: {unknown}. "
+            f"Known: {sorted(DEFAULT_BOUNDS)}."
+        )
+    for symbol, value in bounds.items():
+        if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+            raise ValueError(
+                f"`bounds` for {symbol} must be a (min, max) pair, got {value!r}"
+            )
+        if len(value) != 2:
+            raise ValueError(
+                f"`bounds` for {symbol} must have exactly two entries (min, max), got {len(value)}"
+            )
+        counts: list[int] = []
+        for label, number in zip(("min", "max"), value):
+            if isinstance(number, bool):
+                raise ValueError(f"`bounds` for {symbol}: {label} must be a whole number, got {number!r}")
+            if isinstance(number, int):
+                counts.append(number)
+            elif isinstance(number, float) and number.is_integer():
+                counts.append(int(number))
+            else:
+                raise ValueError(
+                    f"`bounds` for {symbol}: {label} must be a whole number, got {number!r}"
+                )
+        low, high = counts
+        if low < 0 or high < 0:
+            raise ValueError(f"`bounds` for {symbol}: counts cannot be negative ({low}, {high})")
+        if low > high:
+            raise ValueError(f"`bounds` for {symbol}: min {low} is greater than max {high}")
+        if high > MAX_DECLARED_COUNT:
+            raise ValueError(
+                f"`bounds` for {symbol}: max {high} is above the {MAX_DECLARED_COUNT} ceiling"
+            )
+        effective[symbol] = (low, high)
+    return effective
+
+
+def bounds_text(bounds: Mapping[str, tuple[int, int]]) -> str:
+    """Render a bounds table as one compact, stable line: ``C1-60 H0-120 …``.
+
+    One line rather than a nested mapping because this string is recorded in the state, the
+    parameter snapshot and the report, and all three render it as a table cell.
+    """
+
+    return " ".join(f"{symbol}{low}-{high}" for symbol, (low, high) in bounds.items())
+
 _FORMULA_TOKEN_RE = re.compile(r"([A-Z][a-z]?)(\d*)")
 _FORMULA_STRIP_RE = re.compile(r"[\s,._]")
 _MASS_DIGITS = 6
@@ -567,6 +673,7 @@ def enumerate_formulas(
     rdbe_min: float = -0.5,
     rdbe_max: float = 40.0,
     max_combinations: int = 5_000_000,
+    stats: dict[str, object] | None = None,
 ) -> list[EnumeratedFormula]:
     """Enumerate elemental compositions within a mass tolerance of a neutral mass.
 
@@ -587,13 +694,20 @@ def enumerate_formulas(
             number, which is true of closed-shell neutrals.
         rdbe_min, rdbe_max: the accepted RDBE window.
         max_combinations: refuse rather than run for a very long time.
+        stats: optional mapping filled in with the counters of this walk:
+            ``combinations_visited``, ``max_combinations``, ``compositions_in_window``
+            (before any chemistry filter), ``dropped_by_rdbe_window``,
+            ``dropped_by_integer_rdbe``, ``kept`` and ``rdbe_window``. Diagnostic only:
+            nothing reads it back, and it is left untouched when the walk raises.
 
     Returns:
         Candidates sorted by absolute mass error, ascending.
 
     Raises:
-        ValueError: if the target mass or tolerance is not usable, or if the search
-            would exceed ``max_combinations``.
+        EnumerationBudgetExceeded: if the walk hits ``max_combinations``. This is a
+            ``ValueError`` subclass, and it means **nothing was established**, not that
+            the window is empty.
+        ValueError: if the target mass or tolerance is not usable.
     """
 
     if neutral_mass <= 0:
@@ -605,7 +719,15 @@ def enumerate_formulas(
         )
 
     limits = dict(bounds) if bounds is not None else dict(DEFAULT_BOUNDS)
-    order = list(elements) if elements is not None else list(limits)
+    # An element whose maximum is 0 can contribute no atoms, so it can neither add a composition
+    # nor change one — but the walk still visits a node for it at every level, and with twelve
+    # elements that overhead is a factor of several. Dropping it is exact, not an approximation,
+    # and it is what makes `(0, 0)` mean "exclude this element" in cost as well as in chemistry.
+    order = (
+        list(elements)
+        if elements is not None
+        else [symbol for symbol in limits if limits[symbol][1] > 0]
+    )
     for symbol in order:
         if symbol not in limits:
             raise ValueError(f"element '{symbol}' has no bounds")
@@ -624,30 +746,45 @@ def enumerate_formulas(
     # visited first and judged afterwards, rather than pre-counted: a pre-count that
     # multiplies ranges over-estimates by orders of magnitude and would refuse a
     # search that finishes in milliseconds.
+    #
+    # The counters are what make the *successful* path interpretable: a composition
+    # inside the window that no chemistry filter removed is a candidate, and one that a
+    # filter removed is not. Without them, "19 candidates" reads as "19 compositions
+    # exist", which is how a filtered view turns into a confident incomplete answer.
     results: list[EnumeratedFormula] = []
     counts: dict[str, int] = {}
     visited = 0
+    in_window = 0
+    dropped_rdbe = 0
+    dropped_integer = 0
+    kept = 0
 
     def walk(index: int, mass: float) -> None:
-        nonlocal visited
+        nonlocal visited, in_window, dropped_rdbe, dropped_integer, kept
         visited += 1
         if visited > max_combinations:
-            raise ValueError(
+            raise EnumerationBudgetExceeded(
                 f"enumerating within {tolerance_ppm} ppm of {neutral_mass} visited more than "
-                f"{max_combinations} compositions without finishing; tighten the tolerance or "
-                "the element bounds"
+                f"{max_combinations} partial compositions without finishing",
+                neutral_mass=neutral_mass,
+                tolerance_ppm=tolerance_ppm,
+                max_combinations=max_combinations,
             )
         if mass > high_mass:
             return
         if index == len(order):
             if mass < low_mass:
                 return
+            in_window += 1
             species = Formula(tuple(sorted(counts.items())))
             value = rdbe(species)
             if value < rdbe_min or value > rdbe_max:
+                dropped_rdbe += 1
                 return
             if require_integer_rdbe and abs(value - round(value)) > 0.01:
+                dropped_integer += 1
                 return
+            kept += 1
             pattern = isotope_pattern(species)
             results.append(
                 EnumeratedFormula(
@@ -675,9 +812,25 @@ def enumerate_formulas(
     walk(0, 0.0)
 
     if len(results) > max_combinations:
-        raise ValueError(
+        raise EnumerationBudgetExceeded(
             f"enumerating within {tolerance_ppm} ppm of {neutral_mass} produced "
-            f"{len(results)} compositions; tighten the tolerance or the element bounds"
+            f"{len(results)} compositions, more than the {max_combinations} budget",
+            neutral_mass=neutral_mass,
+            tolerance_ppm=tolerance_ppm,
+            max_combinations=max_combinations,
+        )
+
+    if stats is not None:
+        stats.update(
+            {
+                "combinations_visited": visited,
+                "max_combinations": max_combinations,
+                "compositions_in_window": in_window,
+                "dropped_by_rdbe_window": dropped_rdbe,
+                "dropped_by_integer_rdbe": dropped_integer,
+                "kept": kept,
+                "rdbe_window": [float(rdbe_min), float(rdbe_max)],
+            }
         )
 
     # Sort by the closest fit to the target, so the ordering rule downstream has a
@@ -693,6 +846,7 @@ def enumerate_from_precursor(
     adducts: Iterable[str] | None = None,
     bounds: Mapping[str, tuple[int, int]] | None = None,
     require_integer_rdbe: bool = False,
+    stats: dict[str, object] | None = None,
 ) -> list[EnumeratedFormula]:
     """Enumerate compositions consistent with an observed precursor m/z.
 
@@ -700,6 +854,18 @@ def enumerate_from_precursor(
     separately; a composition reachable through several hypotheses is reported once,
     carrying the mass error implied by each. Which hypothesis actually applies is
     part of what the judgement is asked to weigh, so it is never chosen here.
+
+    Args:
+        precursor_mz: observed precursor m/z.
+        precision_ppm: the acquisition's mass accuracy.
+        adducts: adduct hypotheses; defaults to every adduct known.
+        bounds: per-element ``(min, max)`` counts, a whole table (see
+            :func:`enumerate_formulas`; :func:`bounds_over_defaults` builds an overlay).
+        require_integer_rdbe: keep only compositions whose RDBE is a whole number.
+        stats: optional diagnostics. With **one** hypothesis it records the walk's
+            counters (see :func:`enumerate_formulas`); with several, the parameters are
+            recorded but the counts are withheld, because one composition reachable
+            through two hypotheses would be counted twice.
 
     Returns:
         Candidates whose best (smallest absolute) mass error comes first.
@@ -720,13 +886,16 @@ def enumerate_from_precursor(
     #: Best distance to the target of the hypothesis that produced each candidate.
     best_distance: dict[str, float] = {}
     merged: dict[str, EnumeratedFormula] = {}
+    frames: list[dict[str, object]] = []
     for label in labels:
         target = neutral_mass_from_precursor(precursor_mz, label)
+        frame: dict[str, object] = {}
         for candidate in enumerate_formulas(
             target,
             precision_ppm,
             bounds=bounds,
             require_integer_rdbe=require_integer_rdbe,
+            stats=frame,
         ):
             distance = abs(candidate.neutral_mass - target)
             previous = best_distance.get(candidate.formula)
@@ -737,6 +906,31 @@ def enumerate_from_precursor(
             if previous is None or distance < previous:
                 best_distance[candidate.formula] = distance
                 merged[candidate.formula] = candidate
+        frames.append(frame)
+
+    if stats is not None:
+        stats["adduct_hypotheses"] = list(labels)
+        stats["combinations_visited"] = sum(
+            int(frame.get("combinations_visited") or 0) for frame in frames
+        )
+        if frames:
+            stats["max_combinations"] = frames[0].get("max_combinations")
+            stats["rdbe_window"] = frames[0].get("rdbe_window")
+        if len(frames) == 1:
+            for key in (
+                "compositions_in_window",
+                "dropped_by_rdbe_window",
+                "dropped_by_integer_rdbe",
+                "kept",
+            ):
+                stats[key] = frames[0].get(key)
+        else:
+            # Summing per-hypothesis counts would count one composition twice; withholding
+            # them is the honest option, and the hypotheses are still named.
+            stats["counts_withheld"] = (
+                "more than one adduct hypothesis was enumerated, so a composition reachable "
+                "through two of them would be counted twice"
+            )
 
     for candidate in merged.values():
         errors: dict[str, float] = {}

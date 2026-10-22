@@ -29,6 +29,36 @@ PEAKS = [(180.93, 40.0), (182.93, 39.0), (184.93, 13.0), (107.99, 100.0), (74.02
 
 
 class StateConstruction(unittest.TestCase):
+    def test_the_candidate_derivation_reaches_the_state(self) -> None:
+        """The completeness question needs the filters, not just the survivors."""
+
+        derivation = {
+            "source": candidates.SOURCE_ENUMERATED,
+            "compositions_within_window": 108,
+            "candidates_from_source": 19,
+        }
+        request = shaping.build_request(
+            peaks=PEAKS,
+            candidates=make_candidates(),
+            spectrum_facts={"peak_count": len(PEAKS)},
+            precision_ppm=3.0,
+            max_peaks=3,
+            derivation=derivation,
+        )
+        self.assertEqual(request.state["candidate_set_derivation"], derivation)
+
+    def test_a_hit_table_state_carries_no_derivation_block(self) -> None:
+        """No enumeration ran: a block saying so would imply a filter that never applied."""
+
+        request = shaping.build_request(
+            peaks=PEAKS,
+            candidates=make_candidates(),
+            spectrum_facts={"peak_count": len(PEAKS)},
+            precision_ppm=3.0,
+            max_peaks=3,
+        )
+        self.assertNotIn("candidate_set_derivation", request.state)
+
     def test_peaks_are_strongest_first_and_normalised_to_the_base_peak(self) -> None:
         request = shaping.build_request(
             peaks=PEAKS,

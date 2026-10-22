@@ -457,9 +457,61 @@ class Enumeration(unittest.TestCase):
             chemistry.enumerate_formulas(100.0, 3.0, elements=["C", "Xx"])
 
     def test_refuses_rather_than_running_forever(self) -> None:
-        with self.assertRaises(ValueError) as caught:
+        """The budget refusal has its own type, so a caller can say what it means.
+
+        ``EnumerationBudgetExceeded`` means "the search did not finish" — not "the window is
+        empty". Reporting the two with one code turns a missing answer into a wrong one.
+        """
+
+        with self.assertRaises(chemistry.EnumerationBudgetExceeded) as caught:
             chemistry.enumerate_formulas(5000.0, 2000.0, max_combinations=1000)
         self.assertIn("compositions", str(caught.exception))
+        self.assertEqual(caught.exception.max_combinations, 1000)
+        self.assertGreater(caught.exception.neutral_mass, 0.0)
+        self.assertGreater(caught.exception.tolerance_ppm, 0.0)
+
+    def test_the_stats_separate_the_window_from_the_chemistry_filter(self) -> None:
+        """108 compositions are inside this window; the RDBE window removes 89 of them.
+
+        These are the numbers the C6 record is built on, pinned here so a change to the
+        default RDBE window or to the filter order cannot pass silently.
+        """
+
+        stats: dict = {}
+        found = chemistry.enumerate_formulas(194.0812235, 5.0, stats=stats)
+        self.assertEqual(len(found), 19)
+        self.assertEqual(stats["compositions_in_window"], 108)
+        self.assertEqual(stats["dropped_by_rdbe_window"], 89)
+        self.assertEqual(stats["dropped_by_integer_rdbe"], 0)
+        self.assertEqual(stats["kept"], 19)
+        self.assertEqual(stats["rdbe_window"], [-0.5, 40.0])
+        self.assertGreater(stats["combinations_visited"], 0)
+        self.assertEqual(stats["max_combinations"], 5_000_000)
+
+    def test_a_zero_max_element_costs_no_nodes(self) -> None:
+        """``(0, 0)`` must mean "exclude", in cost as well as in chemistry.
+
+        An element whose maximum is 0 can add nothing, but a naive walk still visits a node for
+        it at every level — six of them made a 1.4 M-node search into a 5 M-node refusal. The
+        two tables below describe the same search and must therefore agree exactly.
+        """
+
+        with_zeros = {**{symbol: (0, 0) for symbol in chemistry.DEFAULT_BOUNDS},
+                      "C": (1, 40), "H": (0, 80), "N": (0, 8), "O": (0, 12),
+                      "P": (0, 2), "S": (0, 2)}
+        only_six = {"C": (1, 40), "H": (0, 80), "N": (0, 8), "O": (0, 12),
+                    "P": (0, 2), "S": (0, 2)}
+        zero_stats: dict = {}
+        six_stats: dict = {}
+        zero_found = chemistry.enumerate_formulas(382.23573, 5.0, bounds=with_zeros, stats=zero_stats)
+        six_found = chemistry.enumerate_formulas(382.23573, 5.0, bounds=only_six, stats=six_stats)
+        self.assertEqual(
+            [candidate.formula for candidate in zero_found],
+            [candidate.formula for candidate in six_found],
+        )
+        self.assertEqual(zero_stats["combinations_visited"], six_stats["combinations_visited"])
+        self.assertLessEqual(zero_stats["combinations_visited"], 5_000_000)
+        self.assertIn("C21H34O6", [candidate.formula for candidate in zero_found])
 
     def test_candidates_carry_their_computed_numbers(self) -> None:
         target = chemistry.monoisotopic_mass("C6H6")
@@ -469,6 +521,49 @@ class Enumeration(unittest.TestCase):
         self.assertAlmostEqual(best.rdbe, 4.0, places=9)
         self.assertAlmostEqual(best.isotope.m_plus_1, 0.0614426, places=6)
         self.assertEqual(best.as_dict()["formula"], "C6H6")
+
+
+class BoundsTable(unittest.TestCase):
+    """The user-facing element ranges: overlay semantics, and refusals by name."""
+
+    def test_no_table_is_the_default_table(self) -> None:
+        self.assertEqual(chemistry.bounds_over_defaults(None), dict(chemistry.DEFAULT_BOUNDS))
+
+    def test_an_override_keeps_every_element_it_does_not_mention(self) -> None:
+        """Forgetting an element must make the search wider, never narrower."""
+
+        effective = chemistry.bounds_over_defaults({"H": [0, 40]})
+        self.assertEqual(effective["H"], (0, 40))
+        for symbol, default in chemistry.DEFAULT_BOUNDS.items():
+            if symbol != "H":
+                self.assertEqual(effective[symbol], default)
+
+    def test_a_whole_float_count_is_accepted(self) -> None:
+        """Tool arguments arrive as JSON numbers, where 40 may well be 40.0."""
+
+        self.assertEqual(chemistry.bounds_over_defaults({"C": [1.0, 40.0]})["C"], (1, 40))
+
+    def test_an_unusable_table_is_refused_by_name(self) -> None:
+        cases = {
+            "unknown element": ({"Xx": [0, 1]}, "Xx"),
+            "min above max": ({"C": [2, 1]}, "greater than max"),
+            "not a pair": ({"C": [1]}, "exactly two"),
+            "not numbers": ({"C": ["a", 1]}, "whole number"),
+            "negative": ({"C": [-1, 1]}, "negative"),
+            "absurd ceiling": ({"C": [0, 100_000]}, "ceiling"),
+            "not a mapping": ("C1-60", "mapping"),
+        }
+        for label, (bounds, needle) in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError) as caught:
+                    chemistry.bounds_over_defaults(bounds)
+                self.assertIn(needle, str(caught.exception))
+
+    def test_the_rendered_table_is_one_stable_line(self) -> None:
+        text = chemistry.bounds_text(chemistry.bounds_over_defaults({"H": [0, 40]}))
+        self.assertIn("H0-40", text)
+        self.assertIn("C1-60", text)
+        self.assertNotIn("\n", text)
 
 
 class EnumerationFromPrecursor(unittest.TestCase):

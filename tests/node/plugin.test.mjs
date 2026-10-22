@@ -253,6 +253,43 @@ test('gate_judge forwards every input and fills defaults from the config', async
   }
 })
 
+test('bounds is declared as an open object and forwarded to the worker', async () => {
+  const bridge = makeFakeBridge()
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  try {
+    const peakCsv = writePeakCsv(directory)
+    const tools = buildTools(bridge, makeConfig(), undefined)
+    const judge = tools.find((tool) => tool.name === JUDGE_TOOL_NAME)
+    const prepare = tools.find((tool) => tool.name === PREPARE_TOOL_NAME)
+    const schema = judge.parameters.properties.bounds
+    assert.ok(schema, 'bounds must be declared in the shared schema')
+    assert.equal(schema.type, 'object')
+    assert.equal(
+      schema.additionalProperties,
+      true,
+      'element symbols are dynamic keys, so the object must stay open',
+    )
+    assert.ok(
+      prepare.parameters.properties.bounds,
+      'the preview accepts exactly what the judge accepts',
+    )
+
+    const bounds = { C: [1, 40], H: [0, 80], F: [0, 0] }
+    await judge.execute(
+      { source: peakCsv, precursorMz: 383.243, precisionPpm: 5, bounds },
+      { agent: { session: { header: { cwd: directory } } } },
+    )
+    const call = bridge.calls.find((entry) => entry.op === 'runGate')
+    assert.deepEqual(
+      call.args.bounds,
+      bounds,
+      'the element ranges must reach the worker unchanged, or the refusal stays unexecutable',
+    )
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 test('a per-call model overrides the deployment model', async () => {
   const bridge = makeFakeBridge()
   const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))

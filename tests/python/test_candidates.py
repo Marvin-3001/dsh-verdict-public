@@ -193,11 +193,97 @@ class EnumeratedSource(unittest.TestCase):
         self.assertLessEqual(len(tight), len(wide))
 
     def test_reports_no_candidates_rather_than_an_empty_set(self) -> None:
-        """A tolerance narrower than the gap between any two compositions at m/z 5000."""
+        """A window this narrow contains nothing, and the search finishes saying so.
+
+        Every other element is set to ``(0, 0)`` on purpose: the ranges are an **overlay**, so
+        narrowing C and H alone would leave the other ten elements at their defaults and the
+        5000 Da walk would still hit the visit budget. With the element space this small the
+        search terminates, which is what makes "no composition" an answer rather than a guess.
+        """
+
+        tiny = {symbol: [0, 0] for symbol in chemistry.DEFAULT_BOUNDS}
+        tiny.update({"C": [1, 2], "H": [0, 4]})
+        with self.assertRaises(GateError) as caught:
+            candidates.enumerate_candidates(5000.0, 0.0001, adducts=["[M+H]+"], bounds=tiny)
+        self.assertEqual(caught.exception.code, "NO_CANDIDATES")
+
+    def test_a_visit_budget_is_not_reported_as_an_empty_window(self) -> None:
+        """The refusal means "not established", so it must not share the empty-window code."""
 
         with self.assertRaises(GateError) as caught:
             candidates.enumerate_candidates(5000.0, 0.0001, adducts=["[M+H]+"])
-        self.assertEqual(caught.exception.code, "NO_CANDIDATES")
+        self.assertEqual(caught.exception.code, "BUDGET_EXCEEDED")
+        self.assertIn("bounds", caught.exception.message)
+        self.assertIn("not \"no composition exists\"", caught.exception.message)
+
+
+class BoundsAndDerivation(unittest.TestCase):
+    """The element ranges a caller may pass, and the record of what they searched.
+
+    The record exists so ``"19 candidates"`` cannot be read as "19 compositions exist": it
+    states how many were inside the window, how many each filter removed, and which ranges
+    were searched.
+    """
+
+    #: CHNOPS only, expressed the way the tool takes it: an element set to (0, 0) is excluded.
+    CHNOPS = {
+        "C": [1, 40], "H": [0, 80], "N": [0, 8], "O": [0, 12], "P": [0, 2], "S": [0, 2],
+        "F": [0, 0], "Cl": [0, 0], "Br": [0, 0], "I": [0, 0], "Si": [0, 0], "Na": [0, 0],
+    }
+
+    def test_bounds_narrow_the_search_without_dropping_other_elements(self) -> None:
+        found = candidates.enumerate_candidates(195.0885, 5.0, bounds={"H": [0, 40]})
+        self.assertEqual(len(found), 19)
+        for candidate in found:
+            species = chemistry.Formula.parse(candidate.formula)
+            self.assertLessEqual(species.as_dict.get("H", 0), 40)
+
+    def test_an_excluded_element_is_gone_from_the_results(self) -> None:
+        """The default table produces sodium-bearing compositions; excluding Na removes them."""
+
+        default = candidates.enumerate_candidates(195.0885, 5.0)
+        self.assertTrue(any("Na" in c.formula for c in default), "the default table includes Na")
+        without_na = candidates.enumerate_candidates(195.0885, 5.0, bounds={"Na": [0, 0]})
+        self.assertFalse([c for c in without_na if "Na" in c.formula])
+
+    def test_bounds_make_a_383_da_target_enumerable(self) -> None:
+        """The same target refuses on the default table and succeeds on CHNOPS."""
+
+        with self.assertRaises(GateError) as caught:
+            candidates.enumerate_candidates(383.24301, 5.0)
+        self.assertEqual(caught.exception.code, "BUDGET_EXCEEDED")
+
+        found = candidates.enumerate_candidates(383.24301, 5.0, bounds=self.CHNOPS)
+        self.assertEqual(len(found), 15)
+        self.assertIn("C21H34O6", [candidate.formula for candidate in found])
+
+    def test_an_unusable_bounds_table_is_a_config_error(self) -> None:
+        with self.assertRaises(GateError) as caught:
+            candidates.enumerate_candidates(195.0885, 5.0, bounds={"Q": [0, 1]})
+        self.assertEqual(caught.exception.code, "BAD_CONFIG")
+        self.assertIn("Q", caught.exception.message)
+
+    def test_the_derivation_records_the_window_and_the_filter(self) -> None:
+        stats: dict = {}
+        found = candidates.enumerate_candidates(195.0885, 5.0, stats=stats)
+        derivation = candidates.derivation_record(stats, precursor=195.0885, candidates=found)
+        self.assertIsNotNone(derivation)
+        assert derivation is not None
+        self.assertEqual(derivation["source"], candidates.SOURCE_ENUMERATED)
+        self.assertEqual(derivation["compositions_within_window"], 108)
+        self.assertEqual(derivation["candidates_from_source"], 19)
+        self.assertEqual(derivation["excluded"], {"rdbe_outside_window": 89})
+        self.assertEqual(derivation["rdbe_window"], [-0.5, 40.0])
+        self.assertEqual(derivation["adducts"], ["[M+H]+"])
+        self.assertTrue(str(derivation["element_bounds"]).startswith("C1-60"))
+        self.assertIn("filters above", str(derivation["note"]))
+
+    def test_a_hit_table_run_has_no_derivation(self) -> None:
+        """No enumeration ran, so there is no search to describe — not an empty description."""
+
+        self.assertIsNone(
+            candidates.derivation_record(None, precursor=195.0885, candidates=[])
+        )
 
 
 class Merging(unittest.TestCase):
