@@ -17,6 +17,13 @@ NO_API_KEY = "NO_API_KEY"
 SDK_MISSING = "SDK_MISSING"
 #: Transport-level failure: DNS, connection, TLS, proxy.
 NETWORK = "NETWORK"
+#: The API refused to serve this region or this request for policy reasons (HTTP 451). Not a
+#: credential problem and not a network one: retrying, re-keying and re-routing the proxy all
+#: change nothing, and only a different backend does.
+BLOCKED = "BLOCKED"
+#: A proxy on the way to the API demanded its own credentials (HTTP 407). The API key is not
+#: involved, which is why this is not ``NO_API_KEY``.
+PROXY_AUTH = "PROXY_AUTH"
 #: The API answered 429 and the retry budget is exhausted.
 RATE_LIMITED = "RATE_LIMITED"
 #: The API did not answer within the configured deadline.

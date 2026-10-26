@@ -15,13 +15,12 @@ from __future__ import annotations
 import json
 import pathlib
 import tempfile
-import types
 import unittest
 from unittest import mock
 
 from gate_bridge import ops
 from gate_core import candidates as candidates_module
-from gate_core import shaping
+from gate_core import jev, shaping
 from gate_core.errors import GateError
 from gate_core.jev import JevAnswer, JevResponse
 
@@ -130,7 +129,7 @@ class EnumeratedArchive(unittest.TestCase):
     def run_gate(self, directory: pathlib.Path) -> dict:
         spectrum_path = directory / "peaks.csv"
         spectrum_path.write_text(PEAKS, encoding="utf-8")
-        config = types.SimpleNamespace(model="jev-test")
+        config = jev.JevConfig(model="jev-test")
         with mock.patch.object(ops.jev, "load_config", return_value=config), mock.patch.object(
             ops.jev, "judge", side_effect=answering_judge
         ):
@@ -200,7 +199,7 @@ class RunArtifacts(unittest.TestCase):
         hits_path = directory / "hits.csv"
         hits_path.write_text(hits_table(candidates), encoding="utf-8")
 
-        config = types.SimpleNamespace(model="jev-test")
+        config = jev.JevConfig(model="jev-test")
         with mock.patch.object(ops.jev, "load_config", return_value=config), mock.patch.object(
             ops.jev, "judge", side_effect=judge
         ):
@@ -379,7 +378,7 @@ class ReadArchive(unittest.TestCase):
         spectrum_path.write_text(PEAKS, encoding="utf-8")
         hits_path = directory / "hits.csv"
         hits_path.write_text(hits_table(2), encoding="utf-8")
-        config = types.SimpleNamespace(model="jev-test")
+        config = jev.JevConfig(model="jev-test")
         with mock.patch.object(ops.jev, "load_config", return_value=config), mock.patch.object(
             ops.jev, "judge", side_effect=answering_judge
         ):

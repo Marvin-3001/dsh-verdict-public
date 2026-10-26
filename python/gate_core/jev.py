@@ -23,11 +23,13 @@ import json
 import math
 import os
 import pathlib
+import re
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
+from . import httpstatus, transport
 from .errors import (
     GateError,
     BAD_CONFIG,
@@ -94,6 +96,11 @@ DEFAULT_BACKOFF_S = 1.0
 #: Ceiling on an honoured Retry-After header, in seconds. A server asking for longer
 #: than this is better reported than waited on.
 MAX_RETRY_AFTER_S = 60.0
+
+#: A client or server error status as it appears in an exception's text. The classifier used to
+#: look for the single character ``"5"``, which matched the status of a 451 and a 400 whose
+#: message happened to mention "question 5"; this requires a whole three-digit status.
+STATUS_IN_TEXT = re.compile(r"\b[45]\d\d\b")
 
 #: The three question types, and the answer field each one must carry.
 ANSWER_FIELDS = {"noul": "noul", "choice": "choice", "score": "score"}
@@ -434,8 +441,9 @@ def judge(
     Raises:
         GateError: with ``NO_API_KEY`` when no key is configured, or one of
             ``NETWORK`` / ``RATE_LIMITED`` / ``TIMEOUT`` / ``BAD_RESPONSE`` /
-            ``SCHEMA_VIOLATION``. Every one of these becomes ``unjudged`` upstream; none
-            of them becomes a verdict.
+            ``SCHEMA_VIOLATION``, plus ``BLOCKED`` for a region or policy refusal and
+            ``PROXY_AUTH`` when a proxy on the way asked for its own credentials. Every
+            one of these becomes ``unjudged`` upstream; none of them becomes a verdict.
     """
 
     if config.api_key is None:
@@ -604,7 +612,7 @@ def _call_via_http(
         },
     )
 
-    open_url = opener if callable(opener) else urllib.request.urlopen
+    open_url = opener if callable(opener) else transport.fresh_open
     try:
         with open_url(request, timeout=config.timeout_s) as handle:  # type: ignore[call-arg]
             raw = handle.read()
@@ -641,32 +649,26 @@ def _call_via_http(
 def _http_error(error: urllib.error.HTTPError) -> _Retryable | GateError:
     """Classify an HTTP status into a retryable transport failure or a hard error."""
 
-    status = error.code
-    detail = ""
     try:
-        detail = error.read().decode("utf-8", errors="replace")[:500]
+        body = error.read().decode("utf-8", errors="replace")
     except Exception:  # noqa: BLE001 - the body is optional context
-        detail = ""
-    suffix = f": {detail}" if detail else ""
+        body = ""
 
-    if status == 429:
-        retry_after = _retry_after_seconds(error.headers)
-        return _Retryable(
-            GateError(
-                RATE_LIMITED,
-                f"the API rate-limited the request (HTTP 429){suffix}",
-            ),
-            retry_after=retry_after,
-        )
-    if 500 <= status < 600:
-        return _Retryable(GateError(NETWORK, f"the API failed with HTTP {status}{suffix}"))
-    if status in (401, 403):
-        return GateError(
-            NO_API_KEY,
-            f"the API rejected the credentials (HTTP {status}){suffix}. Check that "
-            "TYPESAFE_API_KEY holds a current key.",
-        )
-    return GateError(BAD_RESPONSE, f"the API answered HTTP {status}{suffix}")
+    return _as_error(
+        httpstatus.classify(error.code, body, retry_after=_retry_after_seconds(error.headers))
+    )
+
+
+def _as_error(reading: httpstatus.StatusReading) -> _Retryable | GateError:
+    """Turn one status reading into the exception the retry loop understands.
+
+    The retry loop already knows how to treat a ``_Retryable``; nothing else decides whether a
+    status is worth another attempt.
+    """
+
+    if reading.retryable:
+        return _Retryable(GateError(reading.code, reading.message), retry_after=reading.retry_after)
+    return GateError(reading.code, reading.message)
 
 
 def _retry_after_seconds(headers: object) -> float | None:
@@ -695,7 +697,22 @@ def _retry_after_seconds(headers: object) -> float | None:
 
 
 def _classify_transport_error(error: Exception) -> _Retryable | GateError:
-    """Best-effort classification of an exception raised by the client SDK."""
+    """Best-effort classification of an exception raised by the client SDK.
+
+    The SDK's API errors carry the status, so it is read from the exception rather than guessed
+    from its text. The text is only a fallback, and that fallback looks for a whole three-digit
+    status: matching a single digit classified a 451 — and a 400 whose message mentioned
+    "question 5" — as a retryable server failure, which is how a region block came to be reported
+    as a network problem after four attempts and seven seconds of backoff.
+    """
+
+    status = _status_of(error)
+    if status is not None:
+        return _as_error(
+            httpstatus.classify(
+                status, _message_of(error), retry_after=_retry_after_from_sdk(error)
+            )
+        )
 
     text = f"{type(error).__name__}: {error}".lower()
     if "timeout" in text or "timed out" in text:
@@ -710,9 +727,44 @@ def _classify_transport_error(error: Exception) -> _Retryable | GateError:
             f"the API answered 404, which normally means the URL is wrong: {error}. The client "
             "SDK appends /v1/systemone to its base_url, so base_url must be the host only.",
         )
-    if any(marker in text for marker in ("connection", "network", "resolve", "ssl", "5")):
+    if any(marker in text for marker in ("connection", "network", "resolve", "ssl")):
         return _Retryable(GateError(NETWORK, f"the request failed: {error}"))
+
+    found = STATUS_IN_TEXT.search(text)
+    if found is not None:
+        return _as_error(httpstatus.classify(int(found.group(0)), str(error)))
     return GateError(BAD_RESPONSE, f"the request failed: {error}")
+
+
+def _status_of(error: Exception) -> int | None:
+    """The HTTP status the SDK attached to this exception, if it attached one."""
+
+    for attribute in ("status", "status_code"):
+        value = getattr(error, attribute, None)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and 100 <= value <= 599:
+            return value
+    return None
+
+
+def _message_of(error: Exception) -> str:
+    """The server's own words, without the status the SDK repeats in front of them."""
+
+    text = str(error)
+    status = _status_of(error)
+    if status is not None and text.startswith(f"{status} "):
+        return text[len(str(status)) + 1 :]
+    return text
+
+
+def _retry_after_from_sdk(error: Exception) -> float | None:
+    """The wait a rate-limited SDK error reported, in seconds, when it reported one."""
+
+    milliseconds = getattr(error, "retry_after_ms", None)
+    if isinstance(milliseconds, bool) or not isinstance(milliseconds, (int, float)):
+        return None
+    return max(float(milliseconds), 0.0) / 1000.0
 
 
 def _parse_response(

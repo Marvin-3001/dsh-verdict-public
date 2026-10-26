@@ -21,8 +21,8 @@ import time
 from typing import Any, Callable, Sequence
 
 from gate_core import candidates as candidates_module
-from gate_core import chemistry, jev, judging, report, shaping, spectrum
-from gate_core.errors import BAD_CONFIG, BAD_RESPONSE, GateError
+from gate_core import chemistry, httpstatus, jev, judging, report, shaping, spectrum, transport
+from gate_core.errors import BAD_CONFIG, BAD_RESPONSE, BLOCKED, NO_API_KEY, PROXY_AUTH, GateError
 
 #: Directory names under the output root. Full material on disk, a bounded summary into
 #: the conversation.
@@ -548,7 +548,13 @@ def op_ping(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _probe_endpoint(base_url: str, timeout_s: float = 10.0) -> tuple[bool, str]:
+#: Probed statuses that mean a judgement cannot run here, even though the host answered. They are
+#: kept apart from ``reachable``: a 451 proves the network works and proves the judgement will be
+#: refused, and collapsing those two facts is what let this check report "ready" on a machine that
+#: could not judge anything. Which statuses those are is decided by ``httpstatus``, never here.
+
+
+def _probe_endpoint(base_url: str, timeout_s: float = 10.0) -> tuple[bool, str, dict[str, Any]]:
     """Whether the API host can be reached at all, with no credentials sent.
 
     This is a deliberately crude reachability probe, and it is here because the two failures
@@ -560,32 +566,116 @@ def _probe_endpoint(base_url: str, timeout_s: float = 10.0) -> tuple[bool, str]:
 
     A HEAD request is used so nothing is sent and nothing is charged. Any HTTP status at all
     counts as reachable, including an error status.
+
+    The third element is the evidence behind the sentence: the status that came back, the stack
+    that was probed, and the proxy the probe went through (credentials removed). The sentence
+    alone used to say "this is an authentication question rather than a network one" for a 404, a
+    407, a 451 and a 500 alike, which is a diagnosis the status does not support.
+
+    ``checkStatus`` in those facts answers a different question from ``reachable``: whether a
+    judgement can run here. It is ``fail`` exactly where the difference matters.
     """
 
     import ssl
     import urllib.error
-    import urllib.request
 
+    status: int | None = None
+    proxy = transport.proxy_for(base_url)
+    facts: dict[str, Any] = {
+        "stack": "urllib",
+        "endpointProbed": base_url,
+        "proxy": proxy,
+        "proxySource": transport.proxy_source(),
+    }
+
+    def finish(
+        reachable: bool, detail: str, check_status: str, code: str | None = None
+    ) -> tuple[bool, str, dict[str, Any]]:
+        facts["httpStatus"] = status
+        facts["checkStatus"] = check_status
+        if code is not None:
+            facts["code"] = code
+        return reachable, detail, facts
+
+    # Built per call on purpose: the module-level opener inside `urllib.request.urlopen` freezes
+    # the proxy configuration at its first use, and this worker answers many calls per process.
     request = urllib.request.Request(base_url, method="HEAD")
     try:
-        with urllib.request.urlopen(request, timeout=timeout_s):
-            return True, f"'{base_url}' answered; the network path is open (no credentials were sent)"
+        with transport.fresh_open(request, timeout=timeout_s) as response:
+            status = getattr(response, "status", None)
+            return finish(
+                True,
+                f"'{base_url}' answered; the network path is open (no credentials were sent)",
+                "ok",
+            )
     except urllib.error.HTTPError as error:
-        return True, (
-            f"'{base_url}' answered HTTP {error.code}; the host is reachable and no credentials "
-            "were sent, so this is an authentication question rather than a network one"
-        )
+        status = error.code
+        reading = httpstatus.classify(error.code)
+
+        if reading.code == NO_API_KEY:
+            # The shared reading says "the API rejected the credentials", which is true of a
+            # judgement and false of this probe: it sends none. A 401/403 here answers the network
+            # question and leaves the key question to the check that reads the key.
+            check_status = "ok"
+            detail = (
+                f"'{base_url}' answered HTTP {error.code}; the host is reachable and no "
+                "credentials were sent, so this is a credential question rather than a network "
+                "one. The api key check above says whether a key is configured at all."
+            )
+        elif reading.code in (BLOCKED, PROXY_AUTH):
+            # Reachable and unusable: the distinction this check exists to keep.
+            check_status = "fail"
+            detail = f"'{base_url}' answered HTTP {error.code}: {reading.message}"
+        else:
+            # The host answered and this status leaves the question open: a 404 is usually the
+            # URL, a 5xx is the server, and neither says this machine cannot judge.
+            check_status = "warn"
+            detail = f"'{base_url}' answered HTTP {error.code}: {reading.message}"
+        return finish(True, detail, check_status, reading.code)
     except urllib.error.URLError as error:
         reason = getattr(error, "reason", error)
         if isinstance(reason, ssl.SSLError) or "ssl" in str(reason).lower():
-            return False, (
+            return finish(
+                False,
                 f"TLS to '{base_url}' could not be established: {reason}. This is usually a "
                 "proxy or trust-store problem rather than a missing package — note that it also "
-                "blocks `pip install`, so a machine in this state cannot fetch the SDK either."
+                "blocks `pip install`, so a machine in this state cannot fetch the SDK either.",
+                "fail",
             )
-        return False, f"'{base_url}' could not be reached: {reason}"
+        return finish(False, f"'{base_url}' could not be reached: {reason}", "fail")
     except (TimeoutError, OSError) as error:
-        return False, f"'{base_url}' could not be reached within {timeout_s} s: {error}"
+        return finish(
+            False, f"'{base_url}' could not be reached within {timeout_s} s: {error}", "fail"
+        )
+
+
+def _reachability_fix(facts: dict[str, Any], reachable: bool) -> str:
+    """What a reader should do about the probe's result. Empty when there is nothing to do."""
+
+    code = facts.get("code")
+    if reachable and facts.get("checkStatus") == "ok":
+        return ""
+    if code == BLOCKED:
+        return (
+            "this is a region or policy block, not a credential or network problem: point "
+            "base_url at a backend that serves this region (the README covers switching "
+            "backends). Retrying, re-keying and re-routing the proxy all change nothing."
+        )
+    if code == PROXY_AUTH:
+        return (
+            "a proxy in front of the API wants its own credentials: fix the proxy configuration. "
+            "The API key is not involved."
+        )
+    if not reachable:
+        return (
+            "check the proxy, the TLS trust store and outbound access to the API host. "
+            "This is an unauthenticated HEAD request: a 401 or 403 means the host IS "
+            "reachable and the credentials are a separate question."
+        )
+    return (
+        "the host answered, so the network path is open; this status is about the URL or the "
+        "server rather than about access from this machine."
+    )
 
 
 def op_check(args: dict[str, Any]) -> dict[str, Any]:
@@ -642,17 +732,18 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
     )
 
     if args.get("probeEndpoint") is not False:
-        reachable, detail = _probe_endpoint(str(environment["base_url"]))
+        reachable, detail, probe_facts = _probe_endpoint(str(environment["base_url"]))
+        # Which transport a judgement would actually use. The probe is always the standard
+        # library, so naming the deployment's own transport is what lets a reader see that the
+        # check and the judgement are not necessarily the same path.
+        probe_facts["transport"] = "typesafe_sdk" if environment["sdk_available"] else "urllib"
         checks.append(
             {
                 "name": "endpoint reachability",
-                "status": "ok" if reachable else "fail",
+                "status": str(probe_facts.get("checkStatus") or ("ok" if reachable else "fail")),
                 "detail": detail,
-                "fix": "" if reachable else (
-                    "check the proxy, the TLS trust store and outbound access to the API host. "
-                    "This is an unauthenticated HEAD request: a 401 or 403 means the host IS "
-                    "reachable and the credentials are a separate question."
-                ),
+                "fix": _reachability_fix(probe_facts, reachable),
+                "facts": probe_facts,
             }
         )
 
@@ -702,8 +793,12 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
             "This check reports the environment; it never changes it. Reachability IS probed, "
             "with one unauthenticated request to the API host — no credentials are sent, which "
             "is the only reason it can be reported here at all. Pass probeEndpoint=false for a "
-            "check that touches no network. A reachable host does not prove the credentials "
-            "work: the first gate_judge call is what establishes that."
+            "check that touches no network. The probe re-reads the proxy configuration on every "
+            "call and reports which proxy it went through, and it always uses the standard "
+            "library: a deployment that sends with the client SDK is probing a different "
+            "transport than the one a judgement uses. A reachable host does not prove the "
+            "credentials work, and a 451 shows that a reachable host does not prove a judgement "
+            "can run: the first gate_judge call is what establishes both."
         ),
     }
 
@@ -819,6 +914,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
     responses: list[jev.JevResponse] = []
     answered: list[tuple[Sequence[candidates_module.Candidate], jev.JevResponse]] = []
     failures: list[tuple[int, GateError]] = []
+    proxies_before = transport.proxies_in_effect()
     for index, group in enumerate(slices, start=1):
         request = shaping.build_request(
             peaks=loaded.peaks,
@@ -850,6 +946,15 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
         snapshot[f"request_{index}_questions"] = len(request.questions)
         snapshot[f"request_{index}_candidates"] = len(group)
         snapshot[f"request_{index}_budget"] = request.budget()
+
+    # Where the bytes went, and whether that answer changed while they were being sent. Written
+    # here, on the shared path, because the answered branch was the only place that recorded a
+    # transport fact: a run that failed — the run a reader most needs to explain — carried none.
+    # A proxy setting that moved between the first and last request is itself an explanation for a
+    # failure that looks like a network fault.
+    snapshot["transport"] = "typesafe_sdk" if jev.sdk_available() else "urllib"
+    snapshot["proxy"] = transport.proxy_for(config.endpoint)
+    snapshot["proxy_changed_during_request"] = proxies_before != transport.proxies_in_effect()
 
     if failures or not responses:
         error = failures[0][1] if failures else GateError(BAD_RESPONSE, "no request was sent")
