@@ -483,6 +483,43 @@ class Checker(unittest.TestCase):
         )
         self.assertEqual(report.verdict, boundary.VERDICT_FAIL)
 
+    def _r4(self, total: int, per: int, kept: int) -> boundary.Finding:
+        self.state["candidate_set"] = self.state["candidate_set"][:kept]
+        report = self.check(
+            snapshot={"candidate_count": total, "max_candidates_per_request": per}
+        )
+        return self.rules(report, "R4_candidate_truncation_declared")[0]
+
+    def test_a_short_last_slice_is_not_a_truncation(self) -> None:
+        """19 = 10 + 9: the second slice is short by construction, not by truncation."""
+
+        finding = self._r4(19, 10, 9)
+        self.assertEqual(finding.verdict, boundary.VERDICT_PASS, finding.detail)
+
+    def test_a_single_candidate_last_slice_is_not_a_truncation(self) -> None:
+        """31 = 10 + 10 + 10 + 1."""
+
+        finding = self._r4(31, 10, 1)
+        self.assertEqual(finding.verdict, boundary.VERDICT_PASS, finding.detail)
+
+    def test_a_five_candidate_last_slice_is_not_a_truncation(self) -> None:
+        """25 = 10 + 10 + 5."""
+
+        finding = self._r4(25, 10, 5)
+        self.assertEqual(finding.verdict, boundary.VERDICT_PASS, finding.detail)
+
+    def test_a_short_last_slice_that_lost_one_more_is_a_violation(self) -> None:
+        """19 = 10 + 9, but this state carries 8: one candidate is missing and undeclared."""
+
+        finding = self._r4(19, 10, 8)
+        self.assertEqual(finding.verdict, boundary.VERDICT_FAIL, finding.detail)
+
+    def test_a_full_slice_is_unchanged(self) -> None:
+        """40 = 10 + 10 + 10 + 10: the regression this fix must not disturb."""
+
+        finding = self._r4(40, 10, 10)
+        self.assertEqual(finding.verdict, boundary.VERDICT_PASS, finding.detail)
+
     def test_without_a_request_ceiling_a_shortfall_is_unverifiable(self) -> None:
         self.state["candidate_set"] = self.state["candidate_set"][:10]
         report = self.check(snapshot={"candidate_count": 40})

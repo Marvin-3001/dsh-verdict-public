@@ -536,8 +536,11 @@ def check_truncation(
     the raw count, because a run that exceeds the per-request ceiling is **split**, and each
     slice's state legitimately carries only its own share. Comparing against the raw count would
     report every multi-slice run as a violation - which is what this rule did before a sliced run
-    was tried against it. Without the ceiling in the snapshot the two are indistinguishable, and
-    the answer is "unverifiable" rather than a guess.
+    was tried against it. That ceiling is an upper bound, not a fixed size: the **last** slice
+    carries the remainder (``candidate_count mod max_candidates_per_request``, or a full slice when
+    the division is exact), so either a full slice or that remainder is accepted. Without the
+    ceiling in the snapshot the two are indistinguishable, and the answer is "unverifiable" rather
+    than a guess.
     """
 
     if not isinstance(snapshot, dict):
@@ -589,8 +592,13 @@ def check_truncation(
             )
         ]
 
+    # A slice carries at most ``per_request`` candidates; the last one carries only what is left
+    # (``total mod per_request``, a full slice when the division is exact). Taking the ceiling as
+    # the size every slice should have reports the last slice of every run whose total is not a
+    # multiple of it as a hidden truncation.
     expected = min(total, per_request)
-    if kept >= expected:
+    last_slice = total % per_request or per_request
+    if kept >= expected or kept == last_slice:
         return [
             Finding(
                 rule="R4_candidate_truncation_declared",
