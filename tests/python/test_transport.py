@@ -15,6 +15,7 @@ No test here opens a socket. The probe is driven through an injected ``fresh_ope
 from __future__ import annotations
 
 import io
+import json
 import tempfile
 import pathlib
 import unittest
@@ -325,7 +326,7 @@ class TheCheckCarriesTheProbesVerdict(unittest.TestCase):
 class TheArchiveRecordsTheTransportEvenWhenItFailed(unittest.TestCase):
     """A failed run is the run whose transport a reader most needs, and it had no record at all."""
 
-    def run_gate(self, judge_side_effect) -> dict:
+    def run_gate(self, judge_side_effect, output_dir: str | None = None) -> dict:
         with tempfile.TemporaryDirectory() as raw_directory:
             spectrum_path = pathlib.Path(raw_directory) / "peaks.csv"
             spectrum_path.write_text(PEAKS, encoding="utf-8")
@@ -335,8 +336,53 @@ class TheArchiveRecordsTheTransportEvenWhenItFailed(unittest.TestCase):
                 "precisionPpm": 5.0,
                 "runId": "g-test-transport",
             }
+            if output_dir is not None:
+                arguments["outputDir"] = output_dir
             with mock.patch.object(jev, "judge", side_effect=judge_side_effect):
                 return ops.op_run_gate(arguments)
+
+    def test_both_snapshots_of_a_failed_run_carry_the_same_keys(self) -> None:
+        """One run is two artifacts; a key that exists in one and not the other is a defect.
+
+        The keys are learnt *after* judging returns (`delivery`, `model_reported`), so a run
+        that never judged is exactly the run where a copy taken too early shows up.
+        """
+
+        with tempfile.TemporaryDirectory() as output_directory:
+            payload = self.run_gate(
+                GateError("BLOCKED", "the API refused for region reasons"),
+                output_dir=output_directory,
+            )
+            logs = json.loads(
+                pathlib.Path(payload["paths"]["snapshot"]).read_text(encoding="utf-8")
+            )
+            result = json.loads(
+                pathlib.Path(payload["paths"]["result"]).read_text(encoding="utf-8")
+            )
+
+        embedded = result["snapshot"]
+        self.assertEqual(
+            set(logs), set(embedded), "the run's two snapshots must describe the same run"
+        )
+        for key in logs:
+            self.assertEqual(logs[key], embedded[key], key)
+        self.assertIn("model_reported", logs)
+        self.assertIsNone(logs["model_reported"])
+        self.assertEqual(logs["delivery"], "")
+
+    def test_an_unjudged_result_states_that_no_model_reported(self) -> None:
+        """Without an archive to compare against, the returned mapping still says it.
+
+        This has to go through `op_run_gate`: the two keys are written by the bridge onto the
+        run's snapshot after `unjudged_result` returns, so a direct unit call never sees them.
+        """
+
+        payload = self.run_gate(GateError("NO_API_KEY", "no key"))
+        snapshot = payload["result"]["snapshot"]
+        self.assertIn("model_reported", snapshot)
+        self.assertIsNone(snapshot["model_reported"])
+        self.assertIn("delivery", snapshot)
+        self.assertEqual(snapshot["delivery"], "")
 
     def test_an_unjudged_run_records_transport_and_proxy(self) -> None:
         payload = self.run_gate(GateError("BLOCKED", "the API refused for region reasons"))

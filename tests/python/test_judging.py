@@ -112,6 +112,22 @@ class UnjudgedContract(unittest.TestCase):
         self.assertEqual(archive["unjudged"][0]["code"], "RATE_LIMITED")
         self.assertIn("RATE_LIMITED", json.dumps(archive))
 
+    def test_an_unjudged_snapshot_cannot_drift_from_the_run(self) -> None:
+        """The result holds the run's snapshot by reference, not a copy taken before it was done.
+
+        The bridge writes the keys it learns after judging onto that same mapping; a copy here
+        is what made a failed run's two archives disagree on their key set.
+        """
+
+        snapshot: dict[str, object] = {"precision_ppm": 3.0}
+        result = judging.unjudged_result(
+            make_candidates(), GateError("TIMEOUT", "deadline"), snapshot=snapshot
+        )
+        self.assertIs(result.snapshot, snapshot)
+        snapshot["model_reported"] = "jev-1.13.0"
+        self.assertEqual(result.snapshot.get("model_reported"), "jev-1.13.0")
+        self.assertEqual(result.as_dict()["snapshot"].get("model_reported"), "jev-1.13.0")
+
 
 class Ordering(unittest.TestCase):
     def test_order_is_by_mass_error_not_confidence(self) -> None:

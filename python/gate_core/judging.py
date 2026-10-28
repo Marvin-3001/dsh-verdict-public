@@ -148,6 +148,8 @@ class GateResult:
     candidate_set_covers: float | None = None
     model: str | None = None
     delivery: str = ""
+    #: Held by reference, never copied: the run writes the keys it learns after judging
+    #: (`delivery`, `model_reported`) onto this mapping, and both archives must see them.
     snapshot: dict[str, object] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     unjudged: list[dict[str, str]] = field(default_factory=list)
@@ -244,7 +246,10 @@ def unjudged_result(
     ]
     return GateResult(
         verdicts=verdicts,
-        snapshot=dict(snapshot or {}),
+        # Held by reference, not copied: `ops` writes `delivery` and `model_reported` onto this
+        # same mapping after this call, and the result archive has to carry them too. The copy
+        # that used to be here made a failed run's two archives disagree on their key set.
+        snapshot=snapshot if snapshot is not None else {},
         warnings=list(warnings)
         + [
             "the judgement did not run, so no candidate has a verdict; this is a result, "
@@ -343,7 +348,9 @@ def collect(
         candidate_set_covers=covers.noul if covers else None,
         model=response.model,
         delivery=response.delivery,
-        snapshot=dict(snapshot or {}),
+        # Same rule as `unjudged_result`: one mapping per run, held by reference. The snapshot
+        # a caller learns more about after this call is still this run's snapshot.
+        snapshot=snapshot if snapshot is not None else {},
         warnings=list(warnings),
     )
     if result.candidate_set_covers is not None and result.candidate_set_covers >= NOUL_YES_THRESHOLD:
