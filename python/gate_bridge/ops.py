@@ -14,6 +14,7 @@ thing this plugin exists to prevent.
 
 from __future__ import annotations
 
+import csv
 import json
 import pathlib
 import re
@@ -22,7 +23,15 @@ from typing import Any, Callable, Sequence
 
 from gate_core import candidates as candidates_module
 from gate_core import chemistry, httpstatus, jev, judging, report, shaping, spectrum, transport
-from gate_core.errors import BAD_CONFIG, BAD_RESPONSE, BLOCKED, NO_API_KEY, PROXY_AUTH, GateError
+from gate_core.errors import (
+    BAD_CONFIG,
+    BAD_RESPONSE,
+    BLOCKED,
+    NO_API_KEY,
+    NO_CANDIDATES,
+    PROXY_AUTH,
+    GateError,
+)
 
 #: Directory names under the output root. Full material on disk, a bounded summary into
 #: the conversation.
@@ -333,15 +342,37 @@ def _build_candidates(
         adduct_hypotheses = [adduct]
         # The sentence that travels with the archive has to say what the set *is*, not just how
         # many members it has: "19 candidate(s) were enumerated within 5 ppm" reads as "19
-        # compositions exist in that window", and it is not true.
+        # compositions exist in that window", and it is not true. There are two reasons a
+        # composition inside the mass window is not in the set, and they must not be added
+        # into one number under one explanation.
         inside = enumeration_stats.get("compositions_in_window")
         dropped_by_rdbe = enumeration_stats.get("dropped_by_rdbe_window")
+        dropped_undefined = enumeration_stats.get("dropped_by_undefined_rdbe")
         if isinstance(inside, int) and isinstance(dropped_by_rdbe, int):
+            reasons: list[str] = []
+            if dropped_by_rdbe:
+                reasons.append(
+                    f"{dropped_by_rdbe} because their RDBE falls outside "
+                    f"{enumeration_stats.get('rdbe_window')}"
+                )
+            if isinstance(dropped_undefined, int) and dropped_undefined:
+                reasons.append(
+                    f"{dropped_undefined} because no RDBE is defined for their composition "
+                    "(they contain an element the formula does not cover), so they could not be "
+                    "tested against the RDBE window"
+                )
+            dropped_total = dropped_by_rdbe + (
+                dropped_undefined if isinstance(dropped_undefined, int) else 0
+            )
+            exclusion = (
+                f"the other {dropped_total} were excluded: " + "; ".join(reasons) + "."
+                if reasons
+                else "no composition inside the window was excluded by a chemistry filter."
+            )
             warnings.append(
                 f"{len(enumerated)} of {inside} composition(s) inside {precision_ppm} ppm of "
-                f"precursor m/z {float(precursor):.4f} survived the filter; the other "
-                f"{dropped_by_rdbe} were excluded because their RDBE falls outside "
-                f"{enumeration_stats.get('rdbe_window')}. The element ranges searched were "
+                f"precursor m/z {float(precursor):.4f} survived the filter; {exclusion} "
+                f"The element ranges searched were "
                 f"{enumeration_stats.get('element_bounds')}. Mass errors are computed against "
                 f"the {adduct} ion."
             )
@@ -527,6 +558,415 @@ def _enumeration_snapshot(
     # A key whose value is unknown is left out rather than recorded as null: the snapshot is
     # read as a list of facts, and "None" in a table cell is a fact about the writer.
     return {key: value for key, value in facts.items() if value is not None}
+
+
+#: Most formulas one call may carry. A batch is for a table a caller already has; past
+#: twenty the rendered summary stops being a summary, and the full table is on disk anyway.
+MAX_FORMULAS = 20
+
+#: Largest number of enumerated compositions a call may return inline.
+MAX_ENUMERATED = 200
+
+#: Elements a chemist would call the common organic set. A formula outside it is not
+#: refused — its counts and masses are still computed — but the reader is told that rules
+#: which assume organic valence do not apply.
+COMMON_ELEMENTS = frozenset({"C", "H", "N", "O", "S", "F", "Cl", "Br", "I"})
+
+
+def _derived_path(args: dict[str, Any], kind: str, prefix: str) -> pathlib.Path | None:
+    """A path for this call's derived table, or ``None`` when there is no output root.
+
+    The stamp carries nanoseconds as well as the second: the worker is resident across
+    calls, so a process id would be the *same* id on the next call and two tables written
+    in the same second would silently replace each other. The write itself is exclusive
+    (see :func:`_write_csv`), so even a collision fails loudly rather than overwriting.
+    """
+
+    root = _output_root(args)
+    if root is None:
+        return None
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = root / kind / f"{prefix}-{stamp}-{time.time_ns()}.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _write_csv(path: pathlib.Path, fieldnames: Sequence[str], rows: Sequence[dict[str, Any]]) -> None:
+    with path.open("x", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+
+
+def _finding(code: str, severity: str, message: str, detail: Any = None) -> dict[str, Any]:
+    value: dict[str, Any] = {"code": code, "severity": severity, "message": message}
+    if detail is not None:
+        value["detail"] = detail
+    return value
+
+
+def _status_of(findings: Sequence[dict[str, Any]]) -> str:
+    severities = {finding["severity"] for finding in findings}
+    if "error" in severities:
+        return "error"
+    if "warning" in severities:
+        return "warning"
+    return "ok"
+
+
+def _worst_status(statuses: Sequence[str]) -> str:
+    rank = {"ok": 0, "warning": 1, "error": 2}
+    return max(statuses, key=lambda value: rank.get(value, 0), default="ok")
+
+
+def _formula_inputs(args: dict[str, Any]) -> list[str]:
+    """The formulas this call asked about, as written, validated as a batch."""
+
+    single = args.get("formula")
+    batch = args.get("formulas")
+    if single is not None and batch is not None:
+        raise GateError(
+            BAD_CONFIG,
+            "give either `formula` (one) or `formulas` (a batch), not both",
+        )
+    if batch is not None:
+        if not isinstance(batch, list) or not batch:
+            raise GateError(BAD_CONFIG, "`formulas` must be a non-empty array of formula strings")
+        if len(batch) > MAX_FORMULAS:
+            raise GateError(
+                BAD_CONFIG,
+                f"`formulas` carries {len(batch)} entries, above the limit of {MAX_FORMULAS}; "
+                "split the table into calls",
+            )
+        if any(not isinstance(item, str) or not item.strip() for item in batch):
+            raise GateError(BAD_CONFIG, "every entry of `formulas` must be a non-empty string")
+        return [item.strip() for item in batch]
+    if isinstance(single, str) and single.strip():
+        return [single.strip()]
+    raise GateError(
+        BAD_CONFIG,
+        "`formula` is required: one formula string, or `formulas` for a batch of up to "
+        f"{MAX_FORMULAS}",
+    )
+
+
+def _formula_result(text: str, adduct: str | None, adduct_shift: float | None) -> dict[str, Any]:
+    """One formula, parsed and measured. Refusals are results, not exceptions."""
+
+    findings: list[dict[str, Any]] = []
+    notes: list[chemistry.ParseNote] = []
+    try:
+        species = chemistry.Formula.parse(text, notes=notes)
+    except chemistry.FormulaSyntaxError as error:
+        return {
+            "input": text,
+            "status": "error",
+            "findings": [_finding(error.code, "error", str(error))],
+        }
+    except ValueError as error:  # defensive: every refusal above is a FormulaSyntaxError
+        return {
+            "input": text,
+            "status": "error",
+            "findings": [_finding("INVALID_FORMULA", "error", str(error))],
+        }
+
+    for note in notes:
+        findings.append(_finding(note.code, "warning", note.message, dict(note.detail)))
+
+    counts = species.as_dict
+    value: dict[str, Any] = {
+        "input": text,
+        "status": "ok",
+        "hillFormula": chemistry.hill_formula(counts),
+        "formulaAsGiven": text,
+        "charge": species.charge,
+        "componentCount": len(species.components),
+        "components": [
+            {
+                "label": component.label,
+                "formula": str(component),
+                "charge": component.charge,
+                "counts": component.as_dict,
+            }
+            for component in species.components
+        ],
+        "neutralMass": round(chemistry.monoisotopic_mass(species), 6),
+        "averageMass": round(chemistry.average_mass(species), 6),
+    }
+
+    if len(species.components) > 1:
+        findings.append(
+            _finding(
+                "MULTIPLE_COMPONENTS",
+                "info",
+                f"the formula has {len(species.components)} components; the total composition "
+                f"{value['hillFormula']} is what the masses and the isotope pattern describe",
+                {"componentCount": len(species.components)},
+            )
+        )
+
+    outside = sorted(symbol for symbol in counts if symbol not in COMMON_ELEMENTS)
+    if outside:
+        findings.append(
+            _finding(
+                "ELEMENTS_OUTSIDE_COMMON_SET",
+                "info",
+                "the formula contains elements outside the usual organic set (C, H, N, O, S and "
+                "the halogens); their counts and masses are computed, but rules that assume "
+                "organic valence do not apply",
+                {"elements": outside},
+            )
+        )
+
+    rdbe_value = chemistry.rdbe(species)
+    if rdbe_value is None:
+        findings.append(
+            _finding(
+                "RDBE_NOT_COMPUTED",
+                "warning",
+                "the ring-and-double-bond equivalent was not computed: "
+                + str(chemistry.rdbe_unavailable_reason(species)),
+                {"unsupportedElements": sorted(s for s in counts if s not in chemistry.RDBE_ELEMENTS)},
+            )
+        )
+    else:
+        value["rdbe"] = round(rdbe_value, 4)
+        if rdbe_value < 0:
+            findings.append(
+                _finding(
+                    "RDBE_NEGATIVE",
+                    "warning",
+                    f"the ring-and-double-bond equivalent is {rdbe_value:g}, which is negative; "
+                    "no neutral closed-shell molecule has a negative value, so either a count is "
+                    "wrong or this is an ion or a radical",
+                    {"rdbe": round(rdbe_value, 4)},
+                )
+            )
+        convention = chemistry.rdbe_convention_note(species)
+        if convention is not None:
+            value["rdbeConvention"] = convention
+            findings.append(_finding("RDBE_CONVENTION", "info", convention))
+
+    try:
+        pattern = chemistry.isotope_pattern(species)
+    except ValueError as error:
+        findings.append(
+            _finding("ISOTOPE_NOT_COMPUTED", "warning", f"the isotope pattern was not computed: {error}")
+        )
+    else:
+        value["isotopeTheory"] = {
+            key: round(number, 6) for key, number in pattern.as_dict().items()
+        }
+        value["isotopeRatios"] = {
+            "relativeTo": "monoisotopic peak (M+0)",
+            **{key: round(number, 6) for key, number in pattern.as_observed_ratios().items()},
+        }
+
+    if adduct is not None:
+        if species.charge != 0:
+            findings.append(
+                _finding(
+                    "ADDUCT_ON_CHARGED_FORMULA",
+                    "error",
+                    f"the formula carries a net charge of {species.charge:+d} and `adduct` was "
+                    "also given; the adduct applies to a neutral composition, so the two are "
+                    "contradictory. Give a neutral formula with the adduct, or the ion formula "
+                    "without one",
+                    {"charge": species.charge, "adduct": adduct},
+                )
+            )
+        elif adduct_shift is not None:
+            value["ionMass"] = round(value["neutralMass"] + adduct_shift, 6)
+            value["ion"] = adduct
+    elif species.charge != 0 and value["neutralMass"] is not None:
+        value["ionMass"] = round(chemistry.ion_monoisotopic_mass(species), 6)
+        value["ion"] = str(species)
+
+    value["status"] = _status_of(findings)
+    if findings:
+        value["findings"] = findings
+    return value
+
+
+def op_formula(args: dict[str, Any]) -> dict[str, Any]:
+    """Parse formulas and report their numbers. Pure arithmetic: no network, no files needed."""
+
+    adduct = args.get("adduct")
+    adduct_shift: float | None = None
+    if adduct is not None:
+        if not isinstance(adduct, str) or not adduct.strip():
+            raise GateError(BAD_CONFIG, "`adduct` must be a non-empty adduct label")
+        adduct = adduct.strip()
+        try:
+            adduct_shift, _charge = chemistry.adduct_mass(adduct)
+        except ValueError as error:
+            raise GateError(BAD_CONFIG, f"adduct is not usable: {error}") from error
+
+    inputs = _formula_inputs(args)
+    results = [_formula_result(text, adduct, adduct_shift) for text in inputs]
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "status": _worst_status([result["status"] for result in results]),
+        "chemistryRules": chemistry.CHEMISTRY_RULES,
+        "count": len(results),
+        "results": results,
+    }
+    if adduct is not None:
+        payload["adduct"] = adduct
+    if len(results) > 1:
+        path = _derived_path(args, "formulas", "formulas")
+        if path is not None:
+            _write_csv(
+                path,
+                [
+                    "input", "status", "hillFormula", "charge", "componentCount", "neutralMass",
+                    "ionMass", "averageMass", "rdbe", "m_plus_1", "m_plus_2", "findings",
+                ],
+                [
+                    {
+                        **result,
+                        "m_plus_1": result.get("isotopeRatios", {}).get("m_plus_1"),
+                        "m_plus_2": result.get("isotopeRatios", {}).get("m_plus_2"),
+                        "findings": " | ".join(
+                            f"{finding['severity']}:{finding['code']}"
+                            for finding in result.get("findings", [])
+                        ),
+                    }
+                    for result in results
+                ],
+            )
+            payload["csvPath"] = str(path)
+    return payload
+
+
+def _limit(args: dict[str, Any], name: str = "limit", default: int = 20) -> int:
+    value = args.get(name, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or int(value) != value:
+        raise GateError(BAD_CONFIG, f"`{name}` must be a whole number, got {value!r}")
+    number = int(value)
+    if number < 1 or number > MAX_ENUMERATED:
+        raise GateError(
+            BAD_CONFIG, f"`{name}` must be between 1 and {MAX_ENUMERATED}, got {number}"
+        )
+    return number
+
+
+def op_enumerate(args: dict[str, Any]) -> dict[str, Any]:
+    """Compositions consistent with an observed m/z. Pure arithmetic: no network, no model."""
+
+    raw_precursor = args.get("precursorMz")
+    try:
+        precursor = float(raw_precursor)
+    except (TypeError, ValueError):
+        raise GateError(
+            BAD_CONFIG,
+            "`precursorMz` is required: the observed precursor m/z, in Th. It is never "
+            "inferred from a peak list, because the molecular ion cannot be identified "
+            "reliably from peaks alone",
+        ) from None
+    if precursor <= 0:
+        raise GateError(BAD_CONFIG, f"`precursorMz` must be positive, got {precursor}")
+
+    precision = _precision(args)
+    adduct_value = args.get("adduct")
+    adduct = (
+        adduct_value.strip()
+        if isinstance(adduct_value, str) and adduct_value.strip()
+        else candidates_module.DEFAULT_ADDUCT
+    )
+    try:
+        chemistry.adduct_mass(adduct)
+    except ValueError as error:
+        raise GateError(BAD_CONFIG, f"adduct is not usable: {error}") from error
+
+    limit = _limit(args)
+    stats: dict[str, object] = {}
+    try:
+        found = candidates_module.enumerate_candidates(
+            precursor,
+            precision,
+            adducts=[adduct],
+            require_integer_rdbe=bool(args.get("requireIntegerRdbe", False)),
+            # Tool-facing: the set is the answer, so a composition whose RDBE is undefined is
+            # shown with the value absent rather than dropped as a plausibility filter would.
+            keep_undefined_rdbe=True,
+            bounds=_bounds(args),
+            stats=stats,
+        )
+    except GateError as error:
+        if error.code != NO_CANDIDATES:
+            raise
+        found = []
+
+    derivation = candidates_module.derivation_record(stats, precursor=precursor, candidates=found)
+    rows: list[dict[str, Any]] = []
+    for candidate in found:
+        entry = candidate.as_state()
+        if candidate.rdbe is None:
+            # Structured, so the rendered summary can say *why* the value is absent rather
+            # than only that it is. Parsing the formula again is cheaper than carrying the
+            # counts through Candidate for this one field.
+            try:
+                species = chemistry.Formula.parse(candidate.formula)
+            except ValueError:
+                pass
+            else:
+                entry["rdbe_unsupported"] = sorted(
+                    symbol for symbol in species.as_dict if symbol not in chemistry.RDBE_ELEMENTS
+                )
+        if candidate.reader_notes:
+            entry["notes"] = list(candidate.reader_notes)
+        rows.append(entry)
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "status": "ok",
+        "chemistryRules": chemistry.CHEMISTRY_RULES,
+        "precursorMz": precursor,
+        "adduct": adduct,
+        "count": len(found),
+        "candidates": rows[:limit],
+        "derivation": derivation,
+    }
+    if precision is not None:
+        payload["precisionPpm"] = precision
+    if len(found) > limit:
+        payload["omitted"] = len(found) - limit
+        payload["note"] = (
+            f"{len(found) - limit} further composition(s) are not listed here; the complete "
+            "table is in the CSV named by `csvPath`"
+        )
+    if not found:
+        payload["status"] = "ok"
+        payload["note"] = (
+            "no composition lies inside this window under the stated bounds. That is an answer, "
+            "not a failure: widen `precisionPpm` or the element bounds to search further"
+        )
+    path = _derived_path(args, "enumerations", "enumeration")
+    if path is not None:
+        _write_csv(
+            path,
+            [
+                "formula", "neutral_mass", "mass_error_ppm", "rdbe", "m_plus_1", "m_plus_2",
+                "rdbe_unsupported",
+            ],
+            [
+                {
+                    "formula": row.get("formula"),
+                    "neutral_mass": row.get("neutral_mass"),
+                    "mass_error_ppm": (row.get("mass_error_ppm_by_adduct") or {}).get(adduct),
+                    "rdbe": row.get("rdbe"),
+                    "m_plus_1": (row.get("isotope_theory") or {}).get("m_plus_1"),
+                    "m_plus_2": (row.get("isotope_theory") or {}).get("m_plus_2"),
+                    "rdbe_unsupported": " ".join(row.get("rdbe_unsupported") or []),
+                }
+                for row in rows
+            ],
+        )
+        payload["csvPath"] = str(path)
+    return payload
 
 
 def op_ping(args: dict[str, Any]) -> dict[str, Any]:
@@ -1194,4 +1634,6 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "shape": op_shape,
     "runGate": op_run_gate,
     "readArchive": op_read_archive,
+    "formula": op_formula,
+    "enumerate": op_enumerate,
 }

@@ -471,19 +471,24 @@ class Enumeration(unittest.TestCase):
         self.assertGreater(caught.exception.tolerance_ppm, 0.0)
 
     def test_the_stats_separate_the_window_from_the_chemistry_filter(self) -> None:
-        """108 compositions are inside this window; the RDBE window removes 89 of them.
+        """108 compositions are inside this window; the RDBE filter removes 95 of them.
 
-        These are the numbers the C6 record is built on, pinned here so a change to the
-        default RDBE window or to the filter order cannot pass silently.
+        Fifty-one fall outside the RDBE window and forty-four contain sodium, for which
+        the value is withheld — a sodium salt would not be the [M+H]+ ion of this
+        precursor, and the old formula gave those a number that only looked like a
+        plausibility test. These are the numbers the C6 record is built on, pinned here
+        so a change to the default RDBE window or to the filter order cannot pass
+        silently.
         """
 
         stats: dict = {}
         found = chemistry.enumerate_formulas(194.0812235, 5.0, stats=stats)
-        self.assertEqual(len(found), 19)
+        self.assertEqual(len(found), 13)
         self.assertEqual(stats["compositions_in_window"], 108)
-        self.assertEqual(stats["dropped_by_rdbe_window"], 89)
+        self.assertEqual(stats["dropped_by_rdbe_window"], 51)
         self.assertEqual(stats["dropped_by_integer_rdbe"], 0)
-        self.assertEqual(stats["kept"], 19)
+        self.assertEqual(stats["dropped_by_undefined_rdbe"], 44)
+        self.assertEqual(stats["kept"], 13)
         self.assertEqual(stats["rdbe_window"], [-0.5, 40.0])
         self.assertGreater(stats["combinations_visited"], 0)
         self.assertEqual(stats["max_combinations"], 5_000_000)
@@ -549,8 +554,8 @@ class Enumeration(unittest.TestCase):
         """The default order refused at 224 Da; the new one finishes, and still stops at 254."""
 
         found = chemistry.enumerate_formulas(223.99272, 5.0)
-        self.assertEqual(len(found), 195)
-        self.assertEqual(len(chemistry.enumerate_formulas(252.0, 5.0)), 362)
+        self.assertEqual(len(found), 114)
+        self.assertEqual(len(chemistry.enumerate_formulas(252.0, 5.0)), 222)
         with self.assertRaises(chemistry.EnumerationBudgetExceeded):
             chemistry.enumerate_formulas(254.0, 5.0)
 

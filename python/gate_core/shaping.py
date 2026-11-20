@@ -23,6 +23,7 @@ from typing import Sequence
 
 from . import candidates as candidates_module
 from .candidates import Candidate
+from .chemistry import CHEMISTRY_RULES
 from .errors import GateError, BAD_CONFIG
 from .rounding import rounded
 
@@ -293,6 +294,10 @@ def build_state(
     than only the snapshot because the request asks the model whether the responsible compound
     could be **absent** from the list; without this block the only available evidence is the
     size of the list, and a filtered set then reads as a complete one.
+
+    ``chemistry_rules`` records which version of the parsing and RDBE rules produced the
+    numbers. Two archives of the same input can differ legitimately across a rule change;
+    without the marker a reader cannot tell that from a computation that went wrong.
     """
 
     ordered = sorted(peaks, key=lambda peak: peak[1], reverse=True)[:max_peaks]
@@ -319,6 +324,11 @@ def build_state(
             ),
         },
         "candidate_set": [candidate.as_state() for candidate in candidate_list],
+        #: Which chemistry rules produced the numbers above. It is part of the state rather
+        #: than only the snapshot because a reader comparing two archives has no other way
+        #: to tell a mass computed under the old single-component parser from one computed
+        #: under the current one, and a RDBE withheld by rule from one that went missing.
+        "chemistry_rules": CHEMISTRY_RULES,
     }
     if precision_ppm is not None:
         state["instrument"] = {

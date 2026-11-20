@@ -6,6 +6,13 @@
 它回答的是谱图分析里通常被跳过的一步：**这个候选该不该信**。判断依据不是模型自己的印象，而是本插件
 先算好的数字（质量误差、RDBE、理论同位素包络）；Jev 只判断这些已算好的值在给定情境下是否可接受。
 
+同一套代码还提供两个**纯本地**入口，不需要 key、不触网、不调模型：
+
+- **正向** `gate_formula`：一个式子（或一批式子）→ 组成、单同位素质量、平均质量、净电荷、RDBE、理论同位素；
+- **反向** `gate_enumerate`：一个观测 m/z 加一个质量精度 → 可能的元素组成、每个组成的质量误差与同位素。
+
+它们与判定路径用的是同一份常量与同一组函数，所以这里报出的质量就是候选被判定时用的质量。
+
 候选有两个来源，且都必须可复现：
 
 - **一个候选表**（CSV，列名见[支持哪些输入](#支持哪些输入)）—— 通常是谱库检索的命中结果；
@@ -21,9 +28,44 @@
 | `gate_prepare` | **只整形，不发送、不落盘**：产出 `gate_judge` 会发出的 state 与 questions，以及 token 预算。它**接受但忽略** `outputDir`（只有 `gate_judge` 会把 run 存档） | **否** | **否** |
 | `gate_judge` | 主流程：整形 → 调用 Jev → 排序 → 落盘档案 → 渲染报告 | 是 | 是 |
 | `gate_read` | 只重读一份已有档案并重新渲染报告（不调用 API、不重新判定） | 否 | 否 |
+| `gate_formula` | 式子（可批量，上限 20）→ Hill 式、逐组分组成、净电荷、中性/离子单同位素质量、平均质量、RDBE（不可定义时缺席并说明）、理论 M+1/M+2（绝对概率与相对 M+0 的比值） | 否 | 否 |
+| `gate_enumerate` | 观测 m/z + 质量精度（+ 加合物、元素范围）→ 候选组成、质量误差、RDBE、理论同位素，并报出实际搜索的范围与各过滤器的计数 | 否 | 否 |
 
-建议从 `gate_prepare` 开始：它不花钱、不触网、不需要 key，并把整形结果（算了哪些数字、生成了
-哪些问题、用了多少预算）完整显示出来。
+建议从 `gate_check` 或 `gate_formula` 开始：两者都不花钱、不触网、不需要 key。要把整形结果看全
+（算了哪些数字、生成了哪些问题、用了多少预算）用 `gate_prepare`。
+
+## 正向与反向入口
+
+`gate_formula` 的参数是 `formula`（一个）**或** `formulas`（一批，上限 20），外加可选的 `adduct`：
+
+```text
+gate_formula formula=C9H8O4
+gate_formula formulas=["C2H6O.H2O","[C13H26NO2]+","Ca(OH)2"]
+gate_formula formula=C2H6O adduct=[M+H]+
+```
+
+- 式子里的电荷是**离子的净电荷**；给了 `adduct` 就按加合物算 `ionMass`，而式子自身不得再带电荷——
+  两处都给且矛盾会报 `ADDUCT_ON_CHARGED_FORMULA`，不会替调用方选一个。
+- 批次里一个式子被拒不会影响其它式子，顶层 `status` 取最差的那个；完整表落
+  `<outputDir>/formulas/<时间戳>-<pid>.csv`。
+- RDBE 只在有定义的元素集上计算（C、H、N、O、S、P、Si 与卤素）；含金属的式子**不猜**，返回缺席并
+  写明原因。P 按三价计，这条约定写在结果的 `rdbeConvention` 里。
+
+`gate_enumerate` 的参数是 `precursorMz`（必需）、`precisionPpm`（缺省用部署配置）、`adduct`（缺省
+`[M+H]+`）、`bounds`、`requireIntegerRdbe`、`limit`（默认 20）与 `outputDir`：
+
+```text
+gate_enumerate precursorMz=300.1234 precisionPpm=5 bounds={"C":[1,40],"H":[0,80],"N":[0,8],"O":[0,12],"P":[0,2],"S":[0,2],"F":[0,0],"Cl":[0,0],"Br":[0,0],"I":[0,0],"Si":[0,0],"Na":[0,0]}
+```
+
+- `bounds` 是**叠加**在内置范围上的：没提到的元素保持默认，`[0,0]` 才是排除。所以想只搜
+  CHNOPS，必须把卤素、Si、Na 显式写成 `[0,0]`（上例就是）；只写六个元素会让其余元素保持默认，
+  5 ppm、338 Da 这个量级通常会耗尽预算并拒绝。范围会原样记进 `derivation`，因为一个过窄的范围
+  会静默删掉真实组成。
+- 搜索有访问预算：搜不完就拒绝并说明"这是没搜完，不是没有组成"；预算由元素范围决定，不是容差。
+- 组成里含 RDBE 不可定义的元素时，该组成仍然列出、`rdbe` 缺席——工具给出的是"范围内有哪些组成"，
+  不是通过可信性过滤的候选集。判定路径的默认相反：它把这类组成丢掉并计数。
+- 完整表落 `<outputDir>/enumerations/<时间戳>-<pid>.csv`。
 
 ## 准备清单
 
@@ -255,7 +297,7 @@ gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
 | `retentionTimeMin` `msLevel` `mode` `windowMin` `mergeTolerance` | mzML 选谱参数；`nearest` / `apex` / `window` 三种模式的含义见参数说明 |
 | `maxPeaks` `maxCandidatesTotal` | 预算控制，覆盖配置表里的同名键 |
 | `model` | 本次调用用的模型 ID，覆盖配置表的 `model`；响应里回报的版本才是写进档案的那个 |
-| `outputDir` | 产物根目录。**`gate_judge` 与 `gate_read` 用它**；**`gate_prepare` 接受但忽略它**（见下）。相对路径按会话工作区解析 |
+| `outputDir` | 产物根目录。**`gate_judge`、`gate_read`、`gate_formula`（批量时）与 `gate_enumerate` 用它**；**`gate_prepare` 接受但忽略它**（见下）。相对路径按会话工作区解析 |
 
 `gate_judge` 另有 `maxCandidatesPerRequest`（单次请求打包的候选数，默认取配置表里的值）；
 `gate_read` 的参数是上面表里的 `outputDir`，加上它自己的 `resultPath`（必需）与 `runId`。
@@ -330,6 +372,13 @@ gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
 
 ## 已知限制
 
+- **元素表只有 12 个元素。** H、C、N、O、P、S、F、Cl、Br、I、Si、Na 有同位素数据；`Fe`、`Ca`、`K`
+  这类元素会被**按名字拒绝**（"this table has no isotope data for Ca"），不是按语法错误拒绝。所以
+  含这些元素的库命中式子在判定路径里仍然拿不到质量、RDBE 与同位素，候选会带一条
+  `formula not usable` 的说明。扩表需要同时把"单同位素 = 最丰同位素"的定义处理掉，不能只加数据。
+- **RDBE 只在有定义的元素集上计算。** C、H、N、O、S、P、Si 与卤素有值；含金属的式子返回缺席
+  并写明原因，**不猜**。P 按三价计（`rdbeConvention` 会写出来）；判定路径的枚举默认把这类
+  "RDBE 不可定义"的组成丢掉并计数，工具路径则列出、值缺席。
 - **无二级质谱的 MS1 数据给不出识别。** 高分辨 MS1 谱能枚举出一组候选，判定也可能保留其中几个而
   **没有赢家**：它把可能性收敛成一个列表，不给出身份。识别需要 MS2 或库命中。
 - **库命中这条路是有效的。** 一份按分子式合并过的候选表会被判定收敛到少数几个，其余多以

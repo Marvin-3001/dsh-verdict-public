@@ -270,14 +270,24 @@ def load_nist_hits(
         )
 
         if formula_text:
+            parse_notes: list[chemistry.ParseNote] = []
             try:
-                species = chemistry.Formula.parse(formula_text)
+                species = chemistry.Formula.parse(formula_text, notes=parse_notes)
             except ValueError as error:
                 candidate.notes.append(f"formula not usable: {error}")
             else:
                 candidate.formula = str(species)
                 candidate.neutral_mass = chemistry.monoisotopic_mass(species)
                 candidate.rdbe = chemistry.rdbe(species)
+                # A withheld RDBE and a parse observation both reach the state: a reader
+                # (and the model) must be able to tell "this rule does not apply" from
+                # "the number went missing", and an ambiguous parse from a clean one.
+                if candidate.rdbe is None:
+                    candidate.notes.append(
+                        "RDBE not computed: " + str(chemistry.rdbe_unavailable_reason(species))
+                    )
+                for note in parse_notes:
+                    candidate.notes.append(note.message)
                 pattern = chemistry.isotope_pattern(species)
                 # Relative to the monoisotopic peak, the scale `isotope_observed` is in.
                 candidate.isotope_theory = pattern.as_observed_ratios()
@@ -354,6 +364,7 @@ def enumerate_candidates(
     *,
     adducts: Sequence[str] | None = None,
     require_integer_rdbe: bool = False,
+    keep_undefined_rdbe: bool = False,
     include_isotope_theory: bool = True,
     bounds: Mapping[str, Sequence[float]] | None = None,
     stats: dict[str, object] | None = None,
@@ -370,6 +381,10 @@ def enumerate_candidates(
         precision_ppm: the acquisition's mass accuracy. ``None`` is refused.
         adducts: adduct hypotheses; defaults to every adduct known.
         require_integer_rdbe: keep only closed-shell-consistent compositions.
+        keep_undefined_rdbe: keep compositions whose RDBE was withheld because the formula
+            is not defined for one of their elements. The default drops them and records
+            how many; keeping them is the tool-facing behaviour, where the set is the
+            answer rather than a plausibility filter.
         include_isotope_theory: compute the theoretical isotope pattern per candidate.
         bounds: per-element ``(min, max)`` counts, **overlaid** on
             :data:`chemistry.DEFAULT_BOUNDS` — an element left out keeps its default and
@@ -417,6 +432,7 @@ def enumerate_candidates(
             adducts=labels,
             bounds=effective_bounds,
             require_integer_rdbe=require_integer_rdbe,
+            keep_undefined_rdbe=keep_undefined_rdbe,
             stats=stats,
         )
     except chemistry.EnumerationBudgetExceeded as error:
@@ -458,6 +474,13 @@ def enumerate_candidates(
             # remark cannot become an argument the judgement rests on.
             reader_notes=plausibility_notes(item.rdbe),
         )
+        if item.rdbe is None:
+            # Reader-facing, like the plausibility notes: the state carries no RDBE key at
+            # all, and this is the sentence that says the value was withheld by rule rather
+            # than lost.
+            candidate.reader_notes.append(
+                "RDBE not computed: " + str(chemistry.rdbe_unavailable_reason(item.formula))
+            )
         if include_isotope_theory:
             # Relative to the monoisotopic peak, the scale `isotope_observed` is in.
             candidate.isotope_theory = item.isotope.as_observed_ratios()
@@ -477,6 +500,7 @@ def enumerate_candidates(
         stats["tolerance_ppm"] = float(precision_ppm)
         stats["element_bounds"] = chemistry.bounds_text(effective_bounds)
         stats["require_integer_rdbe"] = bool(require_integer_rdbe)
+        stats["keep_undefined_rdbe"] = bool(keep_undefined_rdbe)
         stats["candidates_from_source"] = len(candidates)
     return _assign_ids(candidates)
 
@@ -521,6 +545,11 @@ def derivation_record(
         "element_bounds": stats.get("element_bounds"),
         "rdbe_window": stats.get("rdbe_window"),
         "require_integer_rdbe": stats.get("require_integer_rdbe"),
+        "keep_undefined_rdbe": stats.get("keep_undefined_rdbe"),
+        # The cost of the walk, beside the ranges that drove it: a visit count with no
+        # ranges is not comparable across versions, and "it finished" is only meaningful
+        # next to how much of the budget it used.
+        "combinations_visited": stats.get("combinations_visited"),
         "candidates_from_source": listed,
         "note": (
             "the candidate_set lists every composition inside the tolerance that passed the "
@@ -539,7 +568,18 @@ def derivation_record(
             excluded["rdbe_outside_window"] = dropped_rdbe
         if isinstance(dropped_integer, int) and dropped_integer:
             excluded["rdbe_not_a_whole_number"] = dropped_integer
+        dropped_undefined = stats.get("dropped_by_undefined_rdbe")
+        if isinstance(dropped_undefined, int) and dropped_undefined:
+            excluded["rdbe_not_defined"] = dropped_undefined
         derivation["excluded"] = excluded
+    not_computed = stats.get("rdbe_not_computed")
+    if isinstance(not_computed, int) and not_computed:
+        derivation["rdbe_not_computed"] = not_computed
+        derivation["rdbe_note"] = (
+            "these candidates are inside the mass window but their composition contains an "
+            "element the ring-and-double-bond formula is not defined for, so no RDBE was "
+            "computed and the RDBE window did not remove them"
+        )
     if isinstance(stats.get("counts_withheld"), str):
         derivation["counts_withheld"] = stats["counts_withheld"]
     return derivation

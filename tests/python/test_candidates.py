@@ -233,16 +233,24 @@ class BoundsAndDerivation(unittest.TestCase):
 
     def test_bounds_narrow_the_search_without_dropping_other_elements(self) -> None:
         found = candidates.enumerate_candidates(195.0885, 5.0, bounds={"H": [0, 40]})
-        self.assertEqual(len(found), 19)
+        self.assertEqual(len(found), 13)
         for candidate in found:
             species = chemistry.Formula.parse(candidate.formula)
             self.assertLessEqual(species.as_dict.get("H", 0), 40)
 
     def test_an_excluded_element_is_gone_from_the_results(self) -> None:
-        """The default table produces sodium-bearing compositions; excluding Na removes them."""
+        """The default table searches sodium; the default filter then withholds its RDBE.
+
+        Sodium compositions are inside the mass window but no RDBE is defined for them,
+        so the judgement path drops them and records how many. The tool-facing behaviour
+        is the other way round, and this test pins both sides: asking for the withheld
+        ones brings them back.
+        """
 
         default = candidates.enumerate_candidates(195.0885, 5.0)
-        self.assertTrue(any("Na" in c.formula for c in default), "the default table includes Na")
+        self.assertFalse([c for c in default if "Na" in c.formula])
+        with_named = candidates.enumerate_candidates(195.0885, 5.0, keep_undefined_rdbe=True)
+        self.assertTrue(any("Na" in c.formula for c in with_named), "sodium is reachable")
         without_na = candidates.enumerate_candidates(195.0885, 5.0, bounds={"Na": [0, 0]})
         self.assertFalse([c for c in without_na if "Na" in c.formula])
 
@@ -271,9 +279,13 @@ class BoundsAndDerivation(unittest.TestCase):
         assert derivation is not None
         self.assertEqual(derivation["source"], candidates.SOURCE_ENUMERATED)
         self.assertEqual(derivation["compositions_within_window"], 108)
-        self.assertEqual(derivation["candidates_from_source"], 19)
-        self.assertEqual(derivation["excluded"], {"rdbe_outside_window": 89})
+        self.assertEqual(derivation["candidates_from_source"], 13)
+        self.assertEqual(
+            derivation["excluded"],
+            {"rdbe_outside_window": 51, "rdbe_not_defined": 44},
+        )
         self.assertEqual(derivation["rdbe_window"], [-0.5, 40.0])
+        self.assertGreater(derivation["combinations_visited"], 0)
         self.assertEqual(derivation["adducts"], ["[M+H]+"])
         self.assertTrue(str(derivation["element_bounds"]).startswith("C1-60"))
         self.assertIn("filters above", str(derivation["note"]))
@@ -291,14 +303,10 @@ class BoundsAndDerivation(unittest.TestCase):
         The boundary is stated on the **neutral** mass (252 finishes, 254 does not), and a caller
         passes a **precursor** m/z, so the refusing case is ``254 + 1.007276 = 255.0073``. Mixing
         the two is exactly the kind of off-by-a-proton that this plugin refuses everywhere else.
-
-        The count at 225 is 196, not the 195 measured at the rounded neutral mass 223.99272: the
-        plugin derives the neutral from ``precursorMz`` exactly (223.99272353337902), and a
-        difference of 3.5e-6 Da moves one composition across the window edge.
         """
 
         found = candidates.enumerate_candidates(225.0, 5.0)
-        self.assertEqual(len(found), 196)
+        self.assertEqual(len(found), 114)
         with self.assertRaises(GateError) as caught:
             candidates.enumerate_candidates(255.0073, 5.0)
         self.assertEqual(caught.exception.code, "BUDGET_EXCEEDED")

@@ -27,15 +27,25 @@ M+1 = 1.1 % and M+2 = 10.8 % of M — not 6.4 % and 63 %.
 from __future__ import annotations
 
 import itertools
-import re
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Sequence
 
+from .elements import ATOMIC_WEIGHTS, ISOTOPES, has_atomic_weight
+from .formula_syntax import Component, Formula, FormulaSyntaxError, ParseNote, hill_formula
 from .rounding import rounded
 
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
+
+#: Identifies the chemistry rules a number was produced with.
+#:
+#: The marker was introduced with the recursive-descent parser (version 2); archives
+#: written before it carry no marker, which is how a reader tells an old state from one
+#: produced here. It covers the parsing rules, the RDBE applicability rule and the
+#: mass/RDBE conventions together, because those are what make two runs of the same
+#: input comparable.
+CHEMISTRY_RULES = "gate-chemistry/2"
 
 #: Mass of the proton, in daltons. Used for every positive-mode adduct.
 PROTON_MASS = 1.007276466621
@@ -43,43 +53,11 @@ PROTON_MASS = 1.007276466621
 #: Mass of the electron, in daltons. An ion differs from its neutral by the charge.
 ELECTRON_MASS = 0.00054857990907
 
-#: Monoisotopic mass and representative natural abundance of every stable isotope
-#: this plugin knows. A tuple is `(mass, natural abundance)`.
-#:
-#: Abundances are stored so that the **lightest** isotope comes first; the first
-#: entry of each element is that element's monoisotopic (most abundant) isotope.
-ISOTOPES: dict[str, tuple[tuple[float, float], ...]] = {
-    "H": ((1.0078250319, 0.999885), (2.0141017779, 0.000115)),
-    "C": ((12.0, 0.9893), (13.00335483507, 0.0107)),
-    "N": ((14.0030740052, 0.99636), (15.0001088989, 0.00364)),
-    "O": (
-        (15.9949146221, 0.99757),
-        (16.99913150, 0.00038),
-        (17.9991604, 0.00205),
-    ),
-    "P": ((30.97376151, 1.0),),
-    "S": (
-        (31.97207069, 0.9499),
-        (32.97145850, 0.0075),
-        (33.96786683, 0.0425),
-        (35.96708088, 0.0001),
-    ),
-    "F": ((18.99840320, 1.0),),
-    "Cl": ((34.96885271, 0.7576), (36.96590260, 0.2424)),
-    "Br": ((78.9183376, 0.5069), (80.9162906, 0.4931)),
-    "I": ((126.904468, 1.0),),
-    "Si": (
-        (27.9769265327, 0.922297),
-        (28.97649472, 0.046832),
-        (29.97377022, 0.030872),
-    ),
-    "Na": ((22.98976928, 1.0),),
-}
-
-#: Element order used when a formula is rendered. Hill notation: C, then H, then
-#: the rest alphabetically.
-HILL_FIRST = "C"
-HILL_SECOND = "H"
+#: The isotope table and the conventional atomic weights live in
+#: :mod:`gate_core.elements`; the formula grammar and its Hill rendering live in
+#: :mod:`gate_core.formula_syntax`. Both are re-exported here because this module is the
+#: one the rest of the plugin imports, and splitting the call sites over three modules
+#: would make the constants harder to find without making them easier to use.
 
 #: Adducts the enumeration source knows, as `(label, mass shift, charge)`.
 #:
@@ -259,85 +237,7 @@ def bounds_text(bounds: Mapping[str, tuple[int, int]]) -> str:
 
     return " ".join(f"{symbol}{low}-{high}" for symbol, (low, high) in bounds.items())
 
-_FORMULA_TOKEN_RE = re.compile(r"([A-Z][a-z]?)(\d*)")
-_FORMULA_STRIP_RE = re.compile(r"[\s,._]")
 _MASS_DIGITS = 6
-
-
-# --------------------------------------------------------------------------- #
-# Formula parsing and rendering
-# --------------------------------------------------------------------------- #
-
-
-@dataclass(frozen=True)
-class Formula:
-    """An elemental composition.
-
-    Parsing is deliberately strict about element symbols — an unknown symbol is an
-    error rather than something to skip — because a silently dropped element turns
-    into a wrong exact mass, and a wrong exact mass is indistinguishable from a
-    real measurement disagreement downstream.
-    """
-
-    counts: tuple[tuple[str, int], ...]
-
-    @classmethod
-    def parse(cls, text: str) -> "Formula":
-        """Parse a formula string such as ``C5H2Cl3N`` or ``C6H5Br``.
-
-        Raises:
-            ValueError: if a symbol is unknown, a count is not a positive integer,
-                or the string contains no element at all.
-        """
-
-        stripped = _FORMULA_STRIP_RE.sub("", text)
-        if not stripped:
-            raise ValueError("an empty formula cannot be parsed")
-
-        counts: dict[str, int] = {}
-        position = 0
-        for match in _FORMULA_TOKEN_RE.finditer(stripped):
-            if match.start() != position:
-                raise ValueError(
-                    f"'{text}' is not a formula: unexpected text at position {position}"
-                )
-            position = match.end()
-            symbol = match.group(1)
-            digits = match.group(2)
-            if symbol not in ISOTOPES:
-                raise ValueError(f"'{text}' contains unknown element '{symbol}'")
-            count = int(digits) if digits else 1
-            if count <= 0:
-                raise ValueError(f"'{text}' gives element '{symbol}' a count of {count}")
-            counts[symbol] = counts.get(symbol, 0) + count
-
-        if position != len(stripped):
-            raise ValueError(f"'{text}' is not a formula: trailing text")
-        if not counts:
-            raise ValueError(f"'{text}' contains no element")
-
-        return cls(tuple(sorted(counts.items())))
-
-    @property
-    def as_dict(self) -> dict[str, int]:
-        return dict(self.counts)
-
-    def __str__(self) -> str:
-        """Render in Hill notation, which is what the report quotes."""
-
-        counts = self.as_dict
-        ordered: list[tuple[str, int]] = []
-        if HILL_FIRST in counts:
-            ordered.append((HILL_FIRST, counts[HILL_FIRST]))
-        if HILL_SECOND in counts and HILL_SECOND != HILL_FIRST:
-            ordered.append((HILL_SECOND, counts[HILL_SECOND]))
-        for symbol in sorted(counts):
-            if symbol in (HILL_FIRST, HILL_SECOND):
-                continue
-            ordered.append((symbol, counts[symbol]))
-        return "".join(
-            f"{symbol}{count if count != 1 else ''}" for symbol, count in ordered
-        )
 
 
 # --------------------------------------------------------------------------- #
@@ -346,16 +246,48 @@ class Formula:
 
 
 def monoisotopic_mass(formula: Formula | str) -> float:
-    """The neutral monoisotopic mass, in daltons.
+    """The **neutral** monoisotopic mass, in daltons.
 
     The monoisotopic mass uses the lightest isotope of every element, so it is the
-    mass of the M+0 peak, not an average.
+    mass of the M+0 peak, not an average. For an ion this is the mass of the neutral
+    molecule the ion was made from, which is the quantity a precursor-derived neutral
+    target is compared against; the ion's own mass is :func:`ion_monoisotopic_mass`.
     """
 
     species = Formula.parse(formula) if isinstance(formula, str) else formula
     total = 0.0
     for symbol, count in species.counts:
         total += ISOTOPES[symbol][0][0] * count
+    return total
+
+
+def ion_monoisotopic_mass(formula: Formula | str) -> float:
+    """The ion's monoisotopic mass: the neutral composition less its charge in electrons.
+
+    The difference is one electron mass per unit charge — 0.000549 Da, which at m/z 228
+    is 2.4 ppm and therefore above a 5 ppm window's worth of slack. It is the difference
+    between "the mass of C13H26NO2" and "the m/z of [C13H26NO2]+".
+    """
+
+    species = Formula.parse(formula) if isinstance(formula, str) else formula
+    return monoisotopic_mass(species) - species.charge * ELECTRON_MASS
+
+
+def average_mass(formula: Formula | str) -> float:
+    """The conventional average mass, in daltons.
+
+    This is the IUPAC/CIAAW atomic weight sum, not an abundance-weighted mean over
+    :data:`ISOTOPES`. The two differ (aspirin: 180.159 versus 180.157769), and the
+    conventional weight is the one a chemistry reference gives for the same formula, so
+    reporting the other would look like a disagreement between two tools.
+    """
+
+    species = Formula.parse(formula) if isinstance(formula, str) else formula
+    total = 0.0
+    for symbol, count in species.counts:
+        if not has_atomic_weight(symbol):  # pragma: no cover - every massable element has one
+            raise ValueError(f"no average atomic weight is tabulated for '{symbol}'")
+        total += ATOMIC_WEIGHTS[symbol] * count
     return total
 
 
@@ -401,26 +333,88 @@ def mass_error_ppm(measured: float, theoretical: float) -> float:
 # --------------------------------------------------------------------------- #
 
 
-def rdbe(formula: Formula | str) -> float:
+#: Elements whose valence makes the standard ring-and-double-bond equivalent well
+#: defined.
+#:
+#: Silicon is in, with the same contribution as carbon: both are tetravalent, so the
+#: standard formula holds for a silane exactly as it does for a hydrocarbon. Leaving it
+#: out would be worse than a missing value — the walk in :func:`enumerate_formulas`
+#: filters on RDBE, and a silicon composition would have been dropped as "impossible".
+#:
+#: Phosphorus is in too, counted as trivalent. That is a **convention, not a fact**: a
+#: pentavalent phosphate reads as one unsaturation more if P=O is drawn as a double bond.
+#: The reason to keep it is that organophosphates are inside this plugin's enumeration
+#: element set (``DEFAULT_BOUNDS`` carries P), so withholding the value would remove them
+#: from the candidate set without saying so. The convention is declared wherever it can
+#: matter (see :func:`rdbe_convention_note`) rather than left implicit.
+#:
+#: Metals and everything else are out. For them no convention is available, so the value
+#: is withheld and :func:`rdbe` returns ``None``.
+RDBE_ELEMENTS = frozenset({"C", "H", "N", "O", "S", "P", "F", "Cl", "Br", "I", "Si"})
+
+
+def rdbe_unavailable_reason(formula: Formula | str) -> str | None:
+    """Why :func:`rdbe` withholds a value, or ``None`` when it has one.
+
+    The sentence names the offending elements, so a caller can pass it on instead of
+    reporting an absent number with no explanation.
+    """
+
+    species = Formula.parse(formula) if isinstance(formula, str) else formula
+    unsupported = sorted(symbol for symbol in species.as_dict if symbol not in RDBE_ELEMENTS)
+    if not unsupported:
+        return None
+    return (
+        "the ring-and-double-bond equivalent is only defined for C, H, N, O, S, P, Si and "
+        "the halogens; this formula also contains "
+        + ", ".join(unsupported)
+        + ". No valence convention exists for those elements in the formula, so the value "
+        "is withheld rather than guessed"
+    )
+
+
+def rdbe_convention_note(formula: Formula | str) -> str | None:
+    """The convention a computed RDBE rests on, when the composition needs one.
+
+    Only phosphorus needs it today. Returned as a sentence so a caller can attach it to
+    the result instead of presenting a convention-dependent number as if it were not.
+    """
+
+    species = Formula.parse(formula) if isinstance(formula, str) else formula
+    if "P" not in species.as_dict:
+        return None
+    return (
+        "the ring-and-double-bond equivalent counts phosphorus as trivalent; a pentavalent "
+        "phosphate (P=O drawn as a double bond) would read one higher"
+    )
+
+
+def rdbe(formula: Formula | str) -> float | None:
     """Ring-and-double-bond equivalent, also called double bond equivalent.
 
-    Halogens and hydrogen count together; trivalent nitrogen and phosphorus add one
-    to the hydrogen count:
+    Halogens and hydrogen count together; carbon and silicon are tetravalent and add
+    one each; trivalent nitrogen and phosphorus add one to the hydrogen count:
 
-        RDBE = C - (H + X)/2 + N/2 + 1
+        RDBE = (C + Si) - (H + X)/2 + (N + P)/2 + 1
 
-    where ``N`` here is the trivalent count (nitrogen plus phosphorus) and ``X`` is
-    the halogen count. A value of 0.5 is meaningful for a radical ion; a negative
-    value has no structure.
+    where ``X`` is the halogen count. A value of 0.5 is meaningful for a radical ion; a
+    negative value has no structure.
+
+    Returns ``None`` when the composition contains an element for which the formula is
+    not defined (see :data:`RDBE_ELEMENTS` and :func:`rdbe_unavailable_reason`). ``None``
+    is a **withheld answer**, not a missing one: no number has been computed, and no
+    caller may treat the absence as zero.
     """
 
     species = Formula.parse(formula) if isinstance(formula, str) else formula
     counts = species.as_dict
-    carbon = counts.get("C", 0)
+    if any(symbol not in RDBE_ELEMENTS for symbol in counts):
+        return None
+    tetravalent = counts.get("C", 0) + counts.get("Si", 0)
     hydrogen = counts.get("H", 0)
     halogens = sum(counts.get(symbol, 0) for symbol in ("F", "Cl", "Br", "I"))
     trivalent = counts.get("N", 0) + counts.get("P", 0)
-    return carbon - (hydrogen + halogens) / 2 + trivalent / 2 + 1
+    return tetravalent - (hydrogen + halogens) / 2 + trivalent / 2 + 1
 
 
 # --------------------------------------------------------------------------- #
@@ -647,7 +641,7 @@ class EnumeratedFormula:
 
     formula: str
     neutral_mass: float
-    rdbe: float
+    rdbe: float | None
     isotope: IsotopePattern
     #: Per adduct hypothesis: the mass error in ppm implied for that hypothesis.
     mass_error_ppm_by_adduct: dict[str, float]
@@ -659,18 +653,24 @@ class EnumeratedFormula:
         monoisotopic peak — so the same key name cannot mean two different things
         depending on who serialised it. :meth:`IsotopePattern.as_dict` is the absolute
         form and is not comparable against ``isotope_observed``.
+
+        ``rdbe`` is absent when it was withheld, not ``null``: a key with no value is
+        what the state convention forbids, and a reader would otherwise have to guess
+        whether the number is missing or was never computed.
         """
 
-        return {
+        value: dict[str, object] = {
             "formula": self.formula,
             "neutral_mass": rounded(self.neutral_mass, _MASS_DIGITS),
-            "rdbe": rounded(self.rdbe, 2),
             "isotope_theory": self.isotope.as_observed_ratios(),
             "mass_error_ppm_by_adduct": {
                 label: rounded(value, 2)
                 for label, value in self.mass_error_ppm_by_adduct.items()
             },
         }
+        if self.rdbe is not None:
+            value["rdbe"] = rounded(self.rdbe, 2)
+        return value
 
 
 def enumerate_formulas(
@@ -680,6 +680,7 @@ def enumerate_formulas(
     bounds: Mapping[str, tuple[int, int]] | None = None,
     elements: Sequence[str] | None = None,
     require_integer_rdbe: bool = False,
+    keep_undefined_rdbe: bool = False,
     rdbe_min: float = -0.5,
     rdbe_max: float = 40.0,
     max_combinations: int = 5_000_000,
@@ -710,15 +711,28 @@ def enumerate_formulas(
             elements, heaviest first; passing it fixes the order, which changes only the
             cost of the walk.
         require_integer_rdbe: keep only compositions whose RDBE is (near) a whole
-            number, which is true of closed-shell neutrals.
-        rdbe_min, rdbe_max: the accepted RDBE window.
+            number, which is true of closed-shell neutrals. A composition whose RDBE was
+            withheld (see :data:`RDBE_ELEMENTS`) cannot be shown to be closed-shell, so
+            it is dropped too — and counted in ``dropped_by_undefined_rdbe`` rather than
+            disappearing.
+        keep_undefined_rdbe: keep compositions whose RDBE was withheld. The default is
+            ``False`` because the RDBE window is a plausibility filter, and a composition
+            that cannot be tested against it has not passed it; keeping them by default
+            would flood a 5 ppm window with metal-containing salts (measured: 19 kept
+            becomes 73 on a 195 Da target, nearly all of them sodium or phosphorus salts).
+            A caller that wants the wider set says so, and the count of what the filter
+            removed stays in ``dropped_by_undefined_rdbe`` either way.
+        rdbe_min, rdbe_max: the accepted RDBE window. It does not apply to a composition
+            whose RDBE was withheld: there is no value to compare, and dropping it on a
+            comparison that never happened would be a silent removal.
         max_combinations: refuse rather than run for a very long time.
         stats: optional mapping filled in with the counters of this walk:
             ``combinations_visited``, ``max_combinations``, ``compositions_in_window``
             (before any chemistry filter), ``dropped_by_rdbe_window``,
-            ``dropped_by_integer_rdbe``, ``kept``, ``rdbe_window`` and ``element_order``.
-            Diagnostic only: nothing reads it back, and it is left untouched when the walk
-            raises.
+            ``dropped_by_integer_rdbe``, ``dropped_by_undefined_rdbe``,
+            ``rdbe_not_computed`` (kept with an absent RDBE), ``kept``, ``rdbe_window``
+            and ``element_order``. Diagnostic only: nothing reads it back, and it is left
+            untouched when the walk raises.
 
     Returns:
         Candidates sorted by absolute mass error, ascending.
@@ -791,10 +805,13 @@ def enumerate_formulas(
     in_window = 0
     dropped_rdbe = 0
     dropped_integer = 0
+    dropped_undefined = 0
+    undefined_rdbe = 0
     kept = 0
 
     def walk(index: int, mass: float) -> None:
-        nonlocal visited, in_window, dropped_rdbe, dropped_integer, kept
+        nonlocal visited, in_window, dropped_rdbe, dropped_integer, dropped_undefined
+        nonlocal undefined_rdbe, kept
         visited += 1
         if visited > max_combinations:
             raise EnumerationBudgetExceeded(
@@ -824,12 +841,18 @@ def enumerate_formulas(
                 return
             in_window += 1
             value = rdbe(species)
-            if value < rdbe_min or value > rdbe_max:
-                dropped_rdbe += 1
-                return
-            if require_integer_rdbe and abs(value - round(value)) > 0.01:
-                dropped_integer += 1
-                return
+            if value is None:
+                if require_integer_rdbe or not keep_undefined_rdbe:
+                    dropped_undefined += 1
+                    return
+                undefined_rdbe += 1
+            else:
+                if value < rdbe_min or value > rdbe_max:
+                    dropped_rdbe += 1
+                    return
+                if require_integer_rdbe and abs(value - round(value)) > 0.01:
+                    dropped_integer += 1
+                    return
             kept += 1
             pattern = isotope_pattern(species)
             results.append(
@@ -877,6 +900,8 @@ def enumerate_formulas(
                 "compositions_in_window": in_window,
                 "dropped_by_rdbe_window": dropped_rdbe,
                 "dropped_by_integer_rdbe": dropped_integer,
+                "dropped_by_undefined_rdbe": dropped_undefined,
+                "rdbe_not_computed": undefined_rdbe,
                 "kept": kept,
                 "rdbe_window": [float(rdbe_min), float(rdbe_max)],
                 # The visit count is a fact about *this* order, so record the order beside it:
@@ -898,6 +923,7 @@ def enumerate_from_precursor(
     adducts: Iterable[str] | None = None,
     bounds: Mapping[str, tuple[int, int]] | None = None,
     require_integer_rdbe: bool = False,
+    keep_undefined_rdbe: bool = False,
     stats: dict[str, object] | None = None,
 ) -> list[EnumeratedFormula]:
     """Enumerate compositions consistent with an observed precursor m/z.
@@ -914,6 +940,8 @@ def enumerate_from_precursor(
         bounds: per-element ``(min, max)`` counts, a whole table (see
             :func:`enumerate_formulas`; :func:`bounds_over_defaults` builds an overlay).
         require_integer_rdbe: keep only compositions whose RDBE is a whole number.
+        keep_undefined_rdbe: keep compositions whose RDBE was withheld (see
+            :func:`enumerate_formulas`). The default drops them and counts them.
         stats: optional diagnostics. With **one** hypothesis it records the walk's
             counters (see :func:`enumerate_formulas`); with several, the parameters are
             recorded but the counts are withheld, because one composition reachable
@@ -947,6 +975,7 @@ def enumerate_from_precursor(
             precision_ppm,
             bounds=bounds,
             require_integer_rdbe=require_integer_rdbe,
+            keep_undefined_rdbe=keep_undefined_rdbe,
             stats=frame,
         ):
             distance = abs(candidate.neutral_mass - target)
@@ -974,6 +1003,8 @@ def enumerate_from_precursor(
                 "compositions_in_window",
                 "dropped_by_rdbe_window",
                 "dropped_by_integer_rdbe",
+                "dropped_by_undefined_rdbe",
+                "rdbe_not_computed",
                 "kept",
             ):
                 stats[key] = frames[0].get(key)

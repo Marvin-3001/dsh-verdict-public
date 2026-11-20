@@ -148,40 +148,43 @@ class EnumeratedArchive(unittest.TestCase):
             state = json.loads(
                 pathlib.Path(result["paths"]["state_p1"]).read_text(encoding="utf-8")
             )
-            # 19 candidates, ten per request, so each state is a slice and the derivation must
+            # 13 candidates, ten per request, so each state is a slice and the derivation must
             # describe the whole source rather than the slice in front of the reader.
             self.assertEqual(len(state["candidate_set"]), 10)
             derivation = state["candidate_set_derivation"]
             self.assertEqual(derivation["compositions_within_window"], 108)
-            self.assertEqual(derivation["candidates_from_source"], 19)
-            self.assertEqual(derivation["excluded"], {"rdbe_outside_window": 89})
+            self.assertEqual(derivation["candidates_from_source"], 13)
+            self.assertEqual(
+                derivation["excluded"],
+                {"rdbe_outside_window": 51, "rdbe_not_defined": 44},
+            )
             self.assertIn("C1-60", derivation["element_bounds"])
 
             second = json.loads(
                 pathlib.Path(result["paths"]["state_p2"]).read_text(encoding="utf-8")
             )
-            self.assertEqual(len(second["candidate_set"]), 9)
+            self.assertEqual(len(second["candidate_set"]), 3)
             self.assertEqual(second["candidate_set_derivation"], derivation)
 
             snapshot = json.loads(
                 pathlib.Path(result["paths"]["snapshot"]).read_text(encoding="utf-8")
             )
-            self.assertEqual(snapshot["candidate_count"], 19)
+            self.assertEqual(snapshot["candidate_count"], 13)
             self.assertEqual(snapshot["enumeration"]["compositions_in_window"], 108)
-            self.assertEqual(snapshot["enumeration"]["dropped_by_rdbe_window"], 89)
-            self.assertEqual(snapshot["enumeration"]["candidates_from_source"], 19)
+            self.assertEqual(snapshot["enumeration"]["dropped_by_rdbe_window"], 51)
+            self.assertEqual(snapshot["enumeration"]["candidates_from_source"], 13)
             self.assertIn("combinations_visited", snapshot["enumeration"])
             # A5: the visit count is a fact about the walk order, so the order is recorded
             # beside it — otherwise two archives of the same input cannot be compared.
             self.assertTrue(snapshot["enumeration"]["element_order"].startswith("I,"))
 
     def test_the_archived_warning_says_what_the_set_is(self) -> None:
-        """`19 within 5 ppm` reads as `19 compositions exist`. The report must not say that."""
+        """`13 within 5 ppm` reads as `13 compositions exist`. The report must not say that."""
 
         with tempfile.TemporaryDirectory() as raw_directory:
             result = self.run_gate(pathlib.Path(raw_directory))
             markdown = pathlib.Path(result["paths"]["report"]).read_text(encoding="utf-8")
-            self.assertIn("19 of 108 composition(s)", markdown)
+            self.assertIn("13 of 108 composition(s)", markdown)
             self.assertIn("RDBE", markdown)
 
 

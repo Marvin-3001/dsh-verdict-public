@@ -23,11 +23,15 @@ import { test } from 'node:test'
 import { apply, name as pluginName, inject, resolveConfig } from '../../lib/index.js'
 import { GateBridge } from '../../lib/bridge.js'
 import {
-  CHECK_TOOL_NAME, JUDGE_TOOL_NAME, PREPARE_TOOL_NAME, READ_TOOL_NAME, buildTools,
+  CHECK_TOOL_NAME, ENUMERATE_TOOL_NAME, FORMULA_TOOL_NAME, JUDGE_TOOL_NAME, PREPARE_TOOL_NAME,
+  READ_TOOL_NAME, buildTools,
 } from '../../lib/tools.js'
 
-/** The four tools this plugin must contribute, in registration order. */
-const EXPECTED_TOOLS = [CHECK_TOOL_NAME, PREPARE_TOOL_NAME, JUDGE_TOOL_NAME, READ_TOOL_NAME]
+/** The six tools this plugin must contribute, in registration order. */
+const EXPECTED_TOOLS = [
+  CHECK_TOOL_NAME, PREPARE_TOOL_NAME, JUDGE_TOOL_NAME, READ_TOOL_NAME,
+  FORMULA_TOOL_NAME, ENUMERATE_TOOL_NAME,
+]
 
 /** A peak CSV in the documented `mz,intensity` shape. */
 function writePeakCsv(directory) {
@@ -86,6 +90,14 @@ function makeFakeBridge() {
       }
     },
     readArchive: async (args) => { calls.push({ op: 'readArchive', args }); return { ok: true, runId: 'gtest', report: '# report' } },
+    formula: async (args) => {
+      calls.push({ op: 'formula', args })
+      return { ok: true, status: 'ok', chemistryRules: 'gate-chemistry/2', count: 0, results: [] }
+    },
+    enumerate: async (args) => {
+      calls.push({ op: 'enumerate', args })
+      return { ok: true, status: 'ok', count: 0, candidates: [], derivation: {} }
+    },
     dispose: async () => {},
   }
 }
@@ -167,10 +179,70 @@ function writeSettingsFile(directory, text) {
 // Composition
 // --------------------------------------------------------------------------- //
 
-test('apply registers exactly the four gate tools', () => {
+test('apply registers exactly the six gate tools', () => {
   const { ctx, registered } = makeContext()
   apply(ctx, makeConfig())
   assert.deepEqual(registered.map((tool) => tool.name), EXPECTED_TOOLS)
+})
+
+test('gate_formula forwards the batch and adduct, and never an API key', async () => {
+  const bridge = makeFakeBridge()
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const formula = tools.find((tool) => tool.name === FORMULA_TOOL_NAME)
+  const formulas = ['C9H8O4', 'C2H6O.H2O']
+  await formula.execute({ formulas, adduct: '[M+H]+' }, { signal: undefined })
+  const call = bridge.calls.find((entry) => entry.op === 'formula')
+  assert.deepEqual(call.args, { formulas, adduct: '[M+H]+' })
+  assert.equal('apiKeyEnv' in call.args, false)
+})
+
+test('gate_formula render shows the warning itself, not only its count', () => {
+  // A warning counted in the headline but absent from the body is a warning the model
+  // cannot act on: the render is the whole message it sees.
+  const tools = buildTools(makeFakeBridge(), makeConfig(), undefined)
+  const formula = tools.find((tool) => tool.name === FORMULA_TOOL_NAME)
+  const rendered = formula.output.render({}, {
+    ok: true,
+    status: 'warning',
+    count: 1,
+    results: [{
+      input: 'C13H26NO2+',
+      status: 'warning',
+      hillFormula: '[C13H26NO]2+',
+      charge: 2,
+      componentCount: 1,
+      neutralMass: 212.201439,
+      averageMass: 212.357,
+      rdbe: 1.5,
+      isotopeRatios: { m_plus_1: 0.1157, m_plus_2: 0.0123 },
+      findings: [{
+        code: 'CHARGE_TAKEN_FROM_COUNT_DIGITS',
+        severity: 'warning',
+        message: "the trailing '2' was read as a charge of +2",
+      }],
+    }],
+  })
+  assert.match(rendered[0].text, /CHARGE_TAKEN_FROM_COUNT_DIGITS/)
+  assert.match(rendered[0].text, /read as a charge of \+2/)
+  assert.match(rendered[0].text, /M\+1\/M 0\.1157/)
+})
+
+test('gate_enumerate fills the mass accuracy from the config and forwards the bounds', async () => {
+  const bridge = makeFakeBridge()
+  const tools = buildTools(bridge, makeConfig(), undefined)
+  const enumerate = tools.find((tool) => tool.name === ENUMERATE_TOOL_NAME)
+  const bounds = { C: [1, 40], H: [0, 80] }
+  await enumerate.execute(
+    { precursorMz: 250.1234, bounds, limit: 5, requireIntegerRdbe: true },
+    { signal: undefined },
+  )
+  const call = bridge.calls.find((entry) => entry.op === 'enumerate')
+  assert.equal(call.args.precursorMz, 250.1234)
+  assert.equal(call.args.precisionPpm, 3)
+  assert.deepEqual(call.args.bounds, bounds)
+  assert.equal(call.args.limit, 5)
+  assert.equal(call.args.requireIntegerRdbe, true)
+  assert.equal('source' in call.args, false)
 })
 
 test('the plugin declares the seams it needs and exports its name', () => {
@@ -616,12 +688,14 @@ test('every tool renders content blocks, whatever the worker returns', async () 
   // blocks. A `render` that returns a bare string therefore does not merely look wrong:
   // it writes an unreadable event, and the session it belongs to can no longer be
   // resumed or referenced. `gate_read` shipped that way once, so the contract is
-  // asserted here for all four tools rather than for the one that broke.
+  // asserted here for every tool rather than for the one that broke.
   const values = {
     [CHECK_TOOL_NAME]: { ok: true, checks: [{ status: 'pass', name: 'api key' }] },
     [PREPARE_TOOL_NAME]: { ok: true, sent: false, state: {}, questions: {}, candidateCount: 0, budget: {} },
     [JUDGE_TOOL_NAME]: { ok: true, runId: 'g1', result: { verdicts: [] } },
     [READ_TOOL_NAME]: { ok: true, runId: 'g1', report: '# report' },
+    [FORMULA_TOOL_NAME]: { ok: true, status: 'ok', count: 0, results: [] },
+    [ENUMERATE_TOOL_NAME]: { ok: true, status: 'ok', count: 0, candidates: [], derivation: {} },
   }
   const tools = buildTools(makeFakeBridge(), makeConfig(), undefined)
   assert.deepEqual(tools.map((tool) => tool.name), EXPECTED_TOOLS)
