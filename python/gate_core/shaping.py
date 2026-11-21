@@ -23,7 +23,7 @@ from typing import Sequence
 
 from . import candidates as candidates_module
 from .candidates import Candidate
-from .chemistry import CHEMISTRY_RULES
+from .chemistry import CHEMISTRY_RULES, toolkit_version
 from .errors import GateError, BAD_CONFIG
 from .rounding import rounded
 
@@ -329,6 +329,10 @@ def build_state(
         #: to tell a mass computed under the old single-component parser from one computed
         #: under the current one, and a RDBE withheld by rule from one that went missing.
         "chemistry_rules": CHEMISTRY_RULES,
+        #: Which toolkit computed the masses and isotope patterns (e.g. ``rdkit 2026.03.6``).
+        #: The table is data, so its version belongs beside the rules: a reader reproducing a
+        #: mass needs both, and neither is inferable from the number itself.
+        "chemistry_toolkit": toolkit_version(),
     }
     if precision_ppm is not None:
         state["instrument"] = {

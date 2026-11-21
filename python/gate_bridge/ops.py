@@ -30,6 +30,7 @@ from gate_core.errors import (
     NO_API_KEY,
     NO_CANDIDATES,
     PROXY_AUTH,
+    TOOLKIT_UNAVAILABLE,
     GateError,
 )
 
@@ -131,6 +132,20 @@ def _precision(args: dict[str, Any]) -> float | None:
             "accuracy in ppm; a unit-resolution acquisition has none and cannot enumerate.",
         )
     return number
+
+
+def _require_chemistry() -> None:
+    """Refuse before any chemistry work when the toolkit is not importable.
+
+    RDKit is a declared dependency; a deployment that lacks it should be told so by
+    ``gate_check`` and by every chemistry entry point, not by a traceback from deep inside
+    a formula parse.
+    """
+
+    try:
+        chemistry.toolkit_version()
+    except chemistry.ChemistryUnavailable as error:
+        raise GateError(TOOLKIT_UNAVAILABLE, str(error)) from error
 
 
 def _bounds(args: dict[str, Any]) -> dict[str, tuple[int, int]] | None:
@@ -725,7 +740,7 @@ def _formula_result(text: str, adduct: str | None, adduct_shift: float | None) -
             _finding(
                 "RDBE_NOT_COMPUTED",
                 "warning",
-                "the ring-and-double-bond equivalent was not computed: "
+                "the value was withheld: "
                 + str(chemistry.rdbe_unavailable_reason(species)),
                 {"unsupportedElements": sorted(s for s in counts if s not in chemistry.RDBE_ELEMENTS)},
             )
@@ -762,6 +777,15 @@ def _formula_result(text: str, adduct: str | None, adduct_shift: float | None) -
             "relativeTo": "monoisotopic peak (M+0)",
             **{key: round(number, 6) for key, number in pattern.as_observed_ratios().items()},
         }
+        monoisotopic = pattern.envelope.get(0, 0.0)
+        value["isotopeEnvelope"] = (
+            [
+                {"shift": shift, "relativeToM0": round(share / monoisotopic, 6)}
+                for shift, share in pattern.envelope.items()
+            ]
+            if monoisotopic > 0.0
+            else []
+        )
 
     if adduct is not None:
         if species.charge != 0:
@@ -792,6 +816,7 @@ def _formula_result(text: str, adduct: str | None, adduct_shift: float | None) -
 def op_formula(args: dict[str, Any]) -> dict[str, Any]:
     """Parse formulas and report their numbers. Pure arithmetic: no network, no files needed."""
 
+    _require_chemistry()
     adduct = args.get("adduct")
     adduct_shift: float | None = None
     if adduct is not None:
@@ -810,6 +835,7 @@ def op_formula(args: dict[str, Any]) -> dict[str, Any]:
         "ok": True,
         "status": _worst_status([result["status"] for result in results]),
         "chemistryRules": chemistry.CHEMISTRY_RULES,
+        "toolkit": chemistry.toolkit_version(),
         "count": len(results),
         "results": results,
     }
@@ -856,6 +882,7 @@ def _limit(args: dict[str, Any], name: str = "limit", default: int = 20) -> int:
 def op_enumerate(args: dict[str, Any]) -> dict[str, Any]:
     """Compositions consistent with an observed m/z. Pure arithmetic: no network, no model."""
 
+    _require_chemistry()
     raw_precursor = args.get("precursorMz")
     try:
         precursor = float(raw_precursor)
@@ -924,6 +951,7 @@ def op_enumerate(args: dict[str, Any]) -> dict[str, Any]:
         "ok": True,
         "status": "ok",
         "chemistryRules": chemistry.CHEMISTRY_RULES,
+        "toolkit": chemistry.toolkit_version(),
         "precursorMz": precursor,
         "adduct": adduct,
         "count": len(found),
@@ -1171,7 +1199,32 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
         }
     )
 
-    if args.get("probeEndpoint") is not False:
+    try:
+        toolkit = chemistry.toolkit_version()
+    except chemistry.ChemistryUnavailable as error:
+        checks.append(
+            {
+                "name": "chemistry toolkit",
+                "status": "fail",
+                "detail": str(error),
+                "fix": (
+                    "install requirements.txt into the interpreter named by pythonPath; rdkit is "
+                    "required for every mass, RDBE and isotope calculation"
+                ),
+            }
+        )
+    else:
+        checks.append(
+            {
+                "name": "chemistry toolkit",
+                "status": "ok",
+                "detail": f"rdkit {toolkit} is importable",
+                "fix": "",
+            }
+        )
+
+    probe_requested = args.get("probeEndpoint") is not False
+    if probe_requested:
         reachable, detail, probe_facts = _probe_endpoint(str(environment["base_url"]))
         # Which transport a judgement would actually use. The probe is always the standard
         # library, so naming the deployment's own transport is what lets a reader see that the
@@ -1230,15 +1283,21 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
         "environment": environment,
         "checks": checks,
         "note": (
-            "This check reports the environment; it never changes it. Reachability IS probed, "
-            "with one unauthenticated request to the API host — no credentials are sent, which "
-            "is the only reason it can be reported here at all. Pass probeEndpoint=false for a "
-            "check that touches no network. The probe re-reads the proxy configuration on every "
-            "call and reports which proxy it went through, and it always uses the standard "
-            "library: a deployment that sends with the client SDK is probing a different "
-            "transport than the one a judgement uses. A reachable host does not prove the "
-            "credentials work, and a 451 shows that a reachable host does not prove a judgement "
-            "can run: the first gate_judge call is what establishes both."
+            "This check reports the environment; it never changes it. "
+            + (
+                "Reachability was probed with one unauthenticated request to the API host — no "
+                "credentials are sent, which is the only reason it can be reported here at all. "
+                "Pass probeEndpoint=false for a check that touches no network. "
+                if probe_requested
+                else "Reachability was not probed (probeEndpoint=false), so this check touched "
+                "no network. "
+            )
+            + "The probe re-reads the proxy configuration on every call and reports which proxy it "
+            "went through, and it always uses the standard library: a deployment that sends with "
+            "the client SDK is probing a different transport than the one a judgement uses. A "
+            "reachable host does not prove the credentials work, and a 451 shows that a reachable "
+            "host does not prove a judgement can run: the first gate_judge call is what establishes "
+            "both."
         ),
     }
 
@@ -1246,6 +1305,7 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
 def op_shape(args: dict[str, Any]) -> dict[str, Any]:
     """Build the state and questions without sending anything. Never touches the network."""
 
+    _require_chemistry()
     loaded = _load_spectrum(args)
     precision_ppm = _precision(args)
     max_peaks = _setting_int(args, "maxPeaks", "max_peaks", 20)
@@ -1297,6 +1357,7 @@ def op_shape(args: dict[str, Any]) -> dict[str, Any]:
 def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
     """The whole pipeline: shape, judge, order, archive, render."""
 
+    _require_chemistry()
     loaded = _load_spectrum(args)
     precision_ppm = _precision(args)
     max_peaks = _setting_int(args, "maxPeaks", "max_peaks", 20)

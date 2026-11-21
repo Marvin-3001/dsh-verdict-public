@@ -500,7 +500,7 @@ class ObservedIsotope(unittest.TestCase):
         self.assertAlmostEqual(
             hit.isotope_theory["m_plus_1"], pattern.m_plus_1 / pattern.envelope[0], places=5
         )
-        self.assertAlmostEqual(hit.isotope_theory["m_plus_1"], 0.103051, places=5)
+        self.assertAlmostEqual(hit.isotope_theory["m_plus_1"], 0.103212, places=5)
         self.assertNotAlmostEqual(hit.isotope_theory["m_plus_1"], 0.092625, places=3)
 
 

@@ -25,7 +25,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from .elements import ISOTOPES, has_isotope_data, is_element
+from .elements import MONOISOTOPIC_MASS, has_isotope_data, is_element
 
 #: Above this many atoms of one element the number is far past any real molecule and is
 #: more likely a typo than an intention.
@@ -439,7 +439,7 @@ class _Parser:
         if start == 0 or not self.text[start - 1].isalpha():
             return
         element = self._last_symbol or self.text[start - 1]
-        atom_mass = ISOTOPES[element][0][0] if has_isotope_data(element) else 0.0
+        atom_mass = MONOISOTOPIC_MASS[element] if has_isotope_data(element) else 0.0
         lost = (magnitude - 1) * atom_mass
         written = self.text[: start + len(digits)]
         self.notes.append(

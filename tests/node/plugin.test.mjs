@@ -227,6 +227,34 @@ test('gate_formula render shows the warning itself, not only its count', () => {
   assert.match(rendered[0].text, /M\+1\/M 0\.1157/)
 })
 
+test('gate_formula render shows a negative isotope peak when the envelope has one', () => {
+  // Iron's diagnostic peak is M-2 (54Fe below 56Fe), so a render that only prints
+  // M+1/M+2 hides exactly the evidence a metal-containing formula needs.
+  const tools = buildTools(makeFakeBridge(), makeConfig(), undefined)
+  const formula = tools.find((tool) => tool.name === FORMULA_TOOL_NAME)
+  const rendered = formula.output.render({}, {
+    ok: true,
+    status: 'ok',
+    count: 1,
+    results: [{
+      input: 'Fe',
+      status: 'ok',
+      hillFormula: 'Fe',
+      charge: 0,
+      componentCount: 1,
+      neutralMass: 55.934937,
+      averageMass: 55.845,
+      isotopeRatios: { m_plus_1: 0.023094, m_plus_2: 0.003073 },
+      isotopeEnvelope: [
+        { shift: -2, relativeToM0: 0.063701 },
+        { shift: 0, relativeToM0: 1 },
+        { shift: 1, relativeToM0: 0.023094 },
+      ],
+    }],
+  })
+  assert.match(rendered[0].text, /M-2\/M 0\.063701/)
+})
+
 test('gate_enumerate fills the mass accuracy from the config and forwards the bounds', async () => {
   const bridge = makeFakeBridge()
   const tools = buildTools(bridge, makeConfig(), undefined)

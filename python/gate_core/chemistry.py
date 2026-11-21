@@ -13,9 +13,12 @@ judgement reproducible by a reader.
 
 Data sources for the constants:
 
-* monoisotopic masses are IUPAC/CIAAW isotopic masses, in daltons;
-* natural abundances are IUPAC/CIAAW representative isotopic abundances, as used
-  for theoretical isotope patterns in mass spectrometry.
+* the element table — isotope masses, natural abundances and conventional atomic weights
+  — is read from RDKit (:mod:`gate_core.elements`), lazily; the values are IUPAC/CIAAW data;
+* the monoisotopic isotope is the most abundant one (IUPAC), and the isotope envelope
+  therefore allows negative shifts;
+* natural abundances are IUPAC/CIAAW representative isotopic abundances, as used for
+  theoretical isotope patterns in mass spectrometry.
 
 **Intensities are relative to the monoisotopic peak, which is itself below 100 %.**
 That is the standard definition and it matters: for a molecule with several chlorine
@@ -30,7 +33,16 @@ import itertools
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Sequence
 
-from .elements import ATOMIC_WEIGHTS, ISOTOPES, has_atomic_weight
+from .elements import (
+    ATOMIC_WEIGHTS,
+    ISOTOPES,
+    MONOISOTOPIC_ISOTOPES,
+    MONOISOTOPIC_MASS,
+    ChemistryUnavailable,
+    has_atomic_weight,
+    has_isotope_data,
+    toolkit_version,
+)
 from .formula_syntax import Component, Formula, FormulaSyntaxError, ParseNote, hill_formula
 from .rounding import rounded
 
@@ -52,6 +64,13 @@ PROTON_MASS = 1.007276466621
 
 #: Mass of the electron, in daltons. An ion differs from its neutral by the charge.
 ELECTRON_MASS = 0.00054857990907
+
+#: Monoisotopic masses of nitrogen and hydrogen, used only to derive the ammonium
+#: adduct's shift. Literal values rather than a lookup so importing this module does not
+#: require the chemistry toolkit; they are the values the toolkit reports for the
+#: monoisotopic isotope, so the adduct shift agrees with :func:`monoisotopic_mass` exactly.
+NITROGEN_MONOISOTOPIC = 14.003074
+HYDROGEN_MONOISOTOPIC = 1.007825032
 
 #: The isotope table and the conventional atomic weights live in
 #: :mod:`gate_core.elements`; the formula grammar and its Hill rendering live in
@@ -75,12 +94,13 @@ ADDUCTS: tuple[tuple[str, float, int], ...] = (
     ("[M]+", -ELECTRON_MASS, 1),
     ("[M+H]+", PROTON_MASS, 1),
     ("[M+Na]+", 22.98976928 - ELECTRON_MASS, 1),
-    #: NH4+ is N + 4H less one electron. Computed from :data:`ISOTOPES` so that it stays
-    #: consistent with :func:`monoisotopic_mass`, which sums the same table: recovering a
-    #: formula's neutral mass from its ammonium adduct is then exact rather than nearly so.
+    #: NH4+ is N + 4H less one electron. Computed from the monoisotopic masses above so
+    #: that it stays consistent with :func:`monoisotopic_mass`, which sums the same
+    #: isotope the table selects: recovering a formula's neutral mass from its ammonium
+    #: adduct is then exact rather than nearly so.
     (
         "[M+NH4]+",
-        ISOTOPES["N"][0][0] + 4 * ISOTOPES["H"][0][0] - ELECTRON_MASS,
+        NITROGEN_MONOISOTOPIC + 4 * HYDROGEN_MONOISOTOPIC - ELECTRON_MASS,
         1,
     ),
     ("[M+K]+", 38.96370649 - ELECTRON_MASS, 1),
@@ -248,16 +268,20 @@ _MASS_DIGITS = 6
 def monoisotopic_mass(formula: Formula | str) -> float:
     """The **neutral** monoisotopic mass, in daltons.
 
-    The monoisotopic mass uses the lightest isotope of every element, so it is the
-    mass of the M+0 peak, not an average. For an ion this is the mass of the neutral
-    molecule the ion was made from, which is the quantity a precursor-derived neutral
-    target is compared against; the ion's own mass is :func:`ion_monoisotopic_mass`.
+    The monoisotopic mass is the mass of the molecule built from each element's **most
+    abundant** isotope — the IUPAC definition, not "the lightest isotope of each element".
+    For the organic elements the two coincide; for iron they do not (54Fe 5.8 % is lighter,
+    monoisotopic 56Fe 91.8 %), and the distinction decides the answer.
+
+    For an ion this is the mass of the neutral molecule the ion was made from, which is
+    the quantity a precursor-derived neutral target is compared against; the ion's own
+    mass is :func:`ion_monoisotopic_mass`.
     """
 
     species = Formula.parse(formula) if isinstance(formula, str) else formula
     total = 0.0
     for symbol, count in species.counts:
-        total += ISOTOPES[symbol][0][0] * count
+        total += MONOISOTOPIC_MASS[symbol] * count
     return total
 
 
@@ -434,6 +458,12 @@ class IsotopePattern:
     form to compare against ``isotope_observed``, which is read off a peak list
     relative to the monoisotopic peak.
 
+    The monoisotopic peak is the **most abundant** isotope of every element (IUPAC), not
+    the lightest. An envelope can therefore carry **negative** keys: for iron, 54Fe is
+    two neutrons below the monoisotopic 56Fe, so it is an M-2 peak. ``m_plus_1`` and
+    ``m_plus_2`` are always above the monoisotopic peak, which is the direction a
+    comparison with an observed M+1/M+2 is made in.
+
     ``m_plus_1`` and ``m_plus_2`` combine every composition that lands on that nominal
     mass shift: a single 13C, a single 37Cl, two 37Cl, and so on. That is deliberate —
     those contributions are real and a reader comparing against an observed envelope
@@ -479,13 +509,20 @@ class IsotopePattern:
 def isotope_pattern(
     formula: Formula | str, max_shift: int = 4, max_substitutions: int | None = None
 ) -> IsotopePattern:
-    """Compute the theoretical isotope envelope up to ``max_shift`` neutrons.
+    """Compute the theoretical isotope envelope within ``max_shift`` neutrons.
 
     Each element is expanded into one option per **subset of its heavy isotopes**: the
-    empty subset (all atoms monoisotopic) plus, for every isotope combination whose
-    total neutron cost is within ``max_shift``, the multinomial weight of choosing
-    exactly those isotope counts among the element's atoms. The per-element options
-    are then combined, and combinations are bucketed by their nominal mass shift.
+    empty subset (all atoms at the monoisotopic, most abundant isotope) plus, for every
+    isotope combination whose total neutron cost is within the window, the multinomial
+    weight of choosing exactly those isotope counts among the element's atoms. The
+    per-element options are then combined, and combinations are bucketed by their nominal
+    mass shift.
+
+    The window runs in **both directions** (``-max_shift`` … ``+max_shift``): an isotope
+    lighter than the monoisotopic one is an M-1, M-2, … peak. For the organic elements the
+    lightest isotope is the most abundant, so their envelopes are non-negative; for iron,
+    selenium, zinc and about half the periodic table it is not, and the negative side is
+    where 54Fe, 74Se and friends land.
 
     Enumerating subsets rather than "k heavy atoms of this element" is what makes
     sulfur correct. 33S costs one neutron and 34S costs two, and they are different
@@ -495,9 +532,9 @@ def isotope_pattern(
 
     Args:
         formula: the composition, as a string or an already parsed :class:`Formula`.
-        max_shift: how many neutrons deep to go. The default of 4 covers the M+4 peak
-            a dihalogenated compound needs; raise it for a molecule with many
-            chlorines or bromines.
+        max_shift: how many neutrons deep to go, in either direction. The default of 4
+            covers the M+4 peak a dihalogenated compound needs; raise it for a molecule
+            with many chlorines or bromines.
         max_substitutions: how many atoms of one element may carry a heavy isotope at
             once. Defaults to ``max_shift``. It is a **ceiling, not a scaling factor**:
             it decides which choices exist, and never how they are weighted. What it
@@ -534,7 +571,7 @@ def isotope_pattern(
         for (shift, weight), (_symbol, _element_options) in zip(choice, options):
             total_shift += shift
             probability *= weight
-        if total_shift > max_shift or probability == 0.0:
+        if total_shift > max_shift or total_shift < -max_shift or probability == 0.0:
             continue
         envelope[total_shift] = envelope.get(total_shift, 0.0) + probability
 
@@ -551,37 +588,42 @@ def _isotope_options(
     """Every isotope-subset choice of every element, as ``(shift, weight)`` options.
 
     For an element with ``n`` atoms, a choice is a vector of counts over its heavy
-    isotopes: how many atoms carry each one. The remaining atoms keep the
-    monoisotopic isotope. Its weight is the multinomial coefficient times the
+    isotopes: how many atoms carry each one. The remaining atoms keep the **monoisotopic
+    (most abundant)** isotope. Its weight is the multinomial coefficient times the
     abundance of every isotope raised to its count, and its shift is the sum of each
     isotope's neutron cost times its count.
 
-    Only choices within ``max_shift`` neutrons are kept, and at most
-    ``max_substitutions`` atoms of an element may carry a heavy isotope. That second
-    cap is a truncation, not a law of nature — it exists so a 113-hydrogen chain does
-    not multiply the combination count by 114 — and it is therefore a parameter rather
-    than a hidden constant. It gates **which** choices are enumerated only; the weight
-    of each choice is the full multinomial weight over all ``n`` atoms, so a choice is
-    never down-scaled by the cap. Dropping that distinction is what made M+1 too small.
+    A heavy isotope may be **lighter** than the monoisotopic one (shift negative), which
+    is why the walk evaluates the window at the leaf instead of breaking on a positive
+    bound: a later negative isotope can bring the total back inside.
+
+    Only choices within the window are kept, and at most ``max_substitutions`` atoms of an
+    element may carry a heavy isotope. That second cap is a truncation, not a law of
+    nature — it exists so a 113-hydrogen chain does not multiply the combination count by
+    114 — and it is therefore a parameter rather than a hidden constant. It gates **which**
+    choices are enumerated only; the weight of each choice is the full multinomial weight
+    over all ``n`` atoms, so a choice is never down-scaled by the cap. Dropping that
+    distinction is what made M+1 too small.
     """
 
     result: list[tuple[str, list[tuple[int, float]]]] = []
     for symbol, count in species.counts:
         isotopes = ISOTOPES[symbol]
-        monoisotopic_abundance = isotopes[0][1]
+        base_mass, base_abundance = MONOISOTOPIC_ISOTOPES[symbol]
 
         if len(isotopes) == 1:
             # One stable isotope: the element can only scale the M+0 peak.
-            result.append((symbol, [(0, monoisotopic_abundance ** count)]))
+            result.append((symbol, [(0, base_abundance ** count)]))
             continue
 
         heavy = [
-            (round(mass - isotopes[0][0]), abundance)
-            for mass, abundance in isotopes[1:]
-            if round(mass - isotopes[0][0]) <= max_shift
+            (round(mass - base_mass), abundance)
+            for mass, abundance in isotopes
+            if (mass, abundance) != (base_mass, base_abundance)
+            and abs(round(mass - base_mass)) <= max_shift
         ]
         if not heavy:
-            result.append((symbol, [(0, monoisotopic_abundance ** count)]))
+            result.append((symbol, [(0, base_abundance ** count)]))
             continue
 
         substitution_cap = min(count, max_substitutions)
@@ -589,20 +631,19 @@ def _isotope_options(
 
         def walk(index: int, used: int, shift: int, weight: float) -> None:
             if index == len(heavy):
+                if shift > max_shift or shift < -max_shift:
+                    return
                 remaining = count - used
                 element_options.append(
-                    (shift, weight * monoisotopic_abundance ** remaining)
+                    (shift, weight * base_abundance ** remaining)
                 )
                 return
             isotope_shift, isotope_abundance = heavy[index]
             for taken in range(0, substitution_cap - used + 1):
-                next_shift = shift + isotope_shift * taken
-                if next_shift > max_shift:
-                    break
                 walk(
                     index + 1,
                     used + taken,
-                    next_shift,
+                    shift + isotope_shift * taken,
                     weight
                     # The binomial's ``n`` is the atoms of this element still unassigned,
                     # not ``substitution_cap - used``: the multinomial weight of a choice
@@ -770,13 +811,13 @@ def enumerate_formulas(
         if elements is not None
         else sorted(
             (symbol for symbol in limits if limits[symbol][1] > 0),
-            key=lambda symbol: -ISOTOPES[symbol][0][0],
+            key=lambda symbol: -MONOISOTOPIC_MASS[symbol],
         )
     )
     for symbol in order:
         if symbol not in limits:
             raise ValueError(f"element '{symbol}' has no bounds")
-        if symbol not in ISOTOPES:
+        if not has_isotope_data(symbol):
             raise ValueError(f"element '{symbol}' has no isotope data")
 
     window = neutral_mass * tolerance_ppm * 1e-6
@@ -787,7 +828,7 @@ def enumerate_formulas(
     high_limit = high_mass + PRUNE_SLACK
 
     #: Monoisotopic mass per element, used for the mass-budget pruning.
-    monoisotopic = {symbol: ISOTOPES[symbol][0][0] for symbol in order}
+    monoisotopic = {symbol: MONOISOTOPIC_MASS[symbol] for symbol in order}
 
     # The walk below prunes by mass, so the number of vectors it actually visits is
     # far smaller than a product of per-element ranges suggests. It is therefore

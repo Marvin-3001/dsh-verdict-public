@@ -24,11 +24,11 @@
 
 | 工具 | 作用 | 触网 | 需要 key |
 |---|---|---|---|
-| `gate_check` | 只体检：key、SDK、端点可达性、输出目录可写性、是否配了质量精度。**从不修复任何设置**。可达性用一次未认证请求探测（不带凭据），`probeEndpoint=false` 可关闭。探测**每次重建 HTTP 连接器**（之后设置的代理能被看见），并报出拿到的状态码与所经代理：返回 451（地区/策略拒绝）或 407（代理要凭据）时判为**不可用**，而不是"可达" | 仅此一次探测（可关） | 否 |
+| `gate_check` | 只体检：key、SDK、端点可达性、输出目录可写性、是否配了质量精度、**化学工具箱（RDKit）**。**从不修复任何设置**。可达性用一次未认证请求探测（不带凭据），`probeEndpoint=false` 可关闭。探测**每次重建 HTTP 连接器**（之后设置的代理能被看见），并报出拿到的状态码与所经代理：返回 451（地区/策略拒绝）或 407（代理要凭据）时判为**不可用**，而不是"可达" | 仅此一次探测（可关） | 否 |
 | `gate_prepare` | **只整形，不发送、不落盘**：产出 `gate_judge` 会发出的 state 与 questions，以及 token 预算。它**接受但忽略** `outputDir`（只有 `gate_judge` 会把 run 存档） | **否** | **否** |
 | `gate_judge` | 主流程：整形 → 调用 Jev → 排序 → 落盘档案 → 渲染报告 | 是 | 是 |
 | `gate_read` | 只重读一份已有档案并重新渲染报告（不调用 API、不重新判定） | 否 | 否 |
-| `gate_formula` | 式子（可批量，上限 20）→ Hill 式、逐组分组成、净电荷、中性/离子单同位素质量、平均质量、RDBE（不可定义时缺席并说明）、理论 M+1/M+2（绝对概率与相对 M+0 的比值） | 否 | 否 |
+| `gate_formula` | 式子（可批量，上限 20）→ Hill 式、逐组分组成、净电荷、中性/离子单同位素质量（按 IUPAC 取最丰同位素）、平均质量、RDBE（不可定义时缺席并说明）、理论同位素包络（M+1/M+2 的绝对概率与相对 M+0 的比值，以及更轻同位素产生的 M−2/M，如 Fe） | 否 | 否 |
 | `gate_enumerate` | 观测 m/z + 质量精度（+ 加合物、元素范围）→ 候选组成、质量误差、RDBE、理论同位素，并报出实际搜索的范围与各过滤器的计数 | 否 | 否 |
 
 建议从 `gate_check` 或 `gate_formula` 开始：两者都不花钱、不触网、不需要 key。要把整形结果看全
@@ -40,14 +40,17 @@
 
 ```text
 gate_formula formula=C9H8O4
-gate_formula formulas=["C2H6O.H2O","[C13H26NO2]+","Ca(OH)2"]
+gate_formula formulas=["C2H6O.H2O","[C13H26NO2]+","Ca(OH)2","Tc"]
 gate_formula formula=C2H6O adduct=[M+H]+
 ```
 
+- 元素表来自 RDKit：`Ca(OH)2` 能解析并给出 `CaH2O2`；`Tc`（没有天然同位素）按名拒绝。括号、多组分、
+  电荷都认。
 - 式子里的电荷是**离子的净电荷**；给了 `adduct` 就按加合物算 `ionMass`，而式子自身不得再带电荷——
   两处都给且矛盾会报 `ADDUCT_ON_CHARGED_FORMULA`，不会替调用方选一个。
-- 批次里一个式子被拒不会影响其它式子，顶层 `status` 取最差的那个；完整表落
-  `<outputDir>/formulas/<时间戳>-<pid>.csv`。
+- 批次里一个式子被拒不会影响其它式子，顶层 `status` 取最差的那个；摘要表（含 `findings`、M+1/M+2）
+  落 `<outputDir>/formulas/<时间戳>-<ns>.csv`。**完整同位素包络（含 M−2）在结果的 `isotopeEnvelope`
+  里**，不在 CSV 中。
 - RDBE 只在有定义的元素集上计算（C、H、N、O、S、P、Si 与卤素）；含金属的式子**不猜**，返回缺席并
   写明原因。P 按三价计，这条约定写在结果的 `rdbeConvention` 里。
 
@@ -65,16 +68,18 @@ gate_enumerate precursorMz=300.1234 precisionPpm=5 bounds={"C":[1,40],"H":[0,80]
 - 搜索有访问预算：搜不完就拒绝并说明"这是没搜完，不是没有组成"；预算由元素范围决定，不是容差。
 - 组成里含 RDBE 不可定义的元素时，该组成仍然列出、`rdbe` 缺席——工具给出的是"范围内有哪些组成"，
   不是通过可信性过滤的候选集。判定路径的默认相反：它把这类组成丢掉并计数。
-- 完整表落 `<outputDir>/enumerations/<时间戳>-<pid>.csv`。
+- 候选表（M+1/M+2、`rdbe_unsupported`）落 `<outputDir>/enumerations/<时间戳>-<ns>.csv`；
+  **候选的完整包络（含 M−2）目前只有 `gate_formula` 提供**，见"已知限制"。
 
 ## 准备清单
 
 | # | 需要什么 | 谁提供 |
 |---|---|---|
 | 1 | **TypeSafe API key** | 在 [console.typesafe.ai](https://console.typesafe.ai) 申请。没有 key 时除 `gate_judge` 外全部可用 |
-| 2 | **Python 3.11+** | 你的环境。只读峰表 CSV 时无需任何第三方包 |
-| 3 | **DeepSeek Harness**（`dsh`）以及一个 profile | 你的环境 |
-| 4 | 可选：`typesafe-sdk`、`pymzML` | 都写在 `requirements.txt` 里。不装 SDK 就退回官方文档化的 HTTP 端点（只用标准库）；不装 `pymzML` 就只支持峰表 CSV |
+| 2 | **Python 3.11+** | 你的环境 |
+| 3 | **RDKit（必需）** | 在 `requirements.txt` 里。周期表、同位素质量/丰度与原子量都来自它；缺了它 `gate_check` 报 fail，化学入口报 `TOOLKIT_UNAVAILABLE`，不会退回一份手写表 |
+| 4 | **DeepSeek Harness**（`dsh`）以及一个 profile | 你的环境 |
+| 5 | 可选：`typesafe-sdk`、`pymzML` | 都写在 `requirements.txt` 里。不装 SDK 就退回官方文档化的 HTTP 端点（只用标准库）；不装 `pymzML` 就只支持峰表 CSV |
 
 ## 安装
 
@@ -372,13 +377,14 @@ gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
 
 ## 已知限制
 
-- **元素表只有 12 个元素。** H、C、N、O、P、S、F、Cl、Br、I、Si、Na 有同位素数据；`Fe`、`Ca`、`K`
-  这类元素会被**按名字拒绝**（"this table has no isotope data for Ca"），不是按语法错误拒绝。所以
-  含这些元素的库命中式子在判定路径里仍然拿不到质量、RDBE 与同位素，候选会带一条
-  `formula not usable` 的说明。扩表需要同时把"单同位素 = 最丰同位素"的定义处理掉，不能只加数据。
+- **元素覆盖由 RDKit 的周期表决定，不是手写表。** 84 个元素有天然同位素；`Tc`、`Pm` 及更后的元素没有稳定同位素，会被**按名字拒绝**（"no isotope data"），不是按语法错误拒绝。**单同位素按 IUPAC 取最丰同位素**（不是最轻），包络因此支持负位移（M−1、M−2，例如 54Fe）。**枚举的默认范围仍是 12 个有机元素**（C、H、N、O、P、S、F、Cl、Br、I、Si、Na）：把金属放进枚举会把候选集灌满，所以 `bounds` 只能在这 12 个里叠加；式子工具与判定层的质量/同位素则对全部 84 个元素可用。
 - **RDBE 只在有定义的元素集上计算。** C、H、N、O、S、P、Si 与卤素有值；含金属的式子返回缺席
   并写明原因，**不猜**。P 按三价计（`rdbeConvention` 会写出来）；判定路径的枚举默认把这类
   "RDBE 不可定义"的组成丢掉并计数，工具路径则列出、值缺席。
+- **判定层的同位素证据只有 M+1/M+2。** `gate_formula` 的 `isotopeEnvelope` 会列出负位移（例如 Fe 的
+  M−2），但 state 的 `isotope_theory`、观测端读数、问句，以及 `gate_enumerate` 的候选都仍只有 +1/+2；
+  含金属的候选因此只能靠质量误差与谱图，不能用 M−2 比值。扩到 M−2 需要同时改 state 契约、观测读数、
+  问句与枚举候选的形状，是另一次改动。
 - **无二级质谱的 MS1 数据给不出识别。** 高分辨 MS1 谱能枚举出一组候选，判定也可能保留其中几个而
   **没有赢家**：它把可能性收敛成一个列表，不给出身份。识别需要 MS2 或库命中。
 - **库命中这条路是有效的。** 一份按分子式合并过的候选表会被判定收敛到少数几个，其余多以

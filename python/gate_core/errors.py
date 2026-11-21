@@ -43,6 +43,11 @@ NO_CANDIDATES = "NO_CANDIDATES"
 BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
 #: The input file yielded no spectrum.
 NO_SPECTRUM = "NO_SPECTRUM"
+#: The chemistry toolkit (RDKit) is not importable, so no mass, RDBE or isotope pattern can
+#: be computed. A deployment problem, not a bad request: it is reported by ``gate_check``
+#: before any chemistry call, and every chemistry entry point raises this rather than
+#: guessing a number.
+TOOLKIT_UNAVAILABLE = "TOOLKIT_UNAVAILABLE"
 #: The input is a shape this plugin deliberately does not attempt to read.
 UNSUPPORTED_INPUT = "UNSUPPORTED_INPUT"
 #: A configuration value is missing or unusable.

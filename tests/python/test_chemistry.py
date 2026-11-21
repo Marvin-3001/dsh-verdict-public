@@ -168,21 +168,21 @@ class IsotopePattern(unittest.TestCase):
     """
 
     def test_dichloromethane_matches_the_hand_calculation(self) -> None:
-        """CH2Cl2 at the default depth: M+0 = 0.5677, M+1 = 0.00627, M+2 = 0.36327.
+        """CH2Cl2 at the default depth: M+0 = 0.5680, M+1 = 0.006274, M+2 = 0.36307.
 
         The instructive number is the ratio, not the absolute one. Two chlorines make
         M+0 a minority peak, so ``M+1 / M+0`` is only 1.1 % — far below the "about
         1.1 % per carbon" rule of thumb, because that rule is stated for molecules
         whose monoisotopic peak is essentially the whole molecule. Both chlorine
-        atoms contribute to M+2, which is why M+2 is 64 % of M+0.
+        atoms contribute to M+2, which is why M+2 is 63.9 % of M+0.
         """
 
         pattern = chemistry.isotope_pattern("CH2Cl2")
-        self.assertAlmostEqual(pattern.envelope[0], 0.5676858, places=6)
-        self.assertAlmostEqual(pattern.m_plus_1, 0.0062705, places=6)
-        self.assertAlmostEqual(pattern.m_plus_2, 0.3632724, places=6)
+        self.assertAlmostEqual(pattern.envelope[0], 0.5679856, places=6)
+        self.assertAlmostEqual(pattern.m_plus_1, 0.0062738, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2, 0.3630685, places=6)
         self.assertAlmostEqual(pattern.m_plus_1 / pattern.envelope[0], 0.011046, places=5)
-        self.assertAlmostEqual(pattern.m_plus_2 / pattern.envelope[0], 0.639919, places=5)
+        self.assertAlmostEqual(pattern.m_plus_2 / pattern.envelope[0], 0.639221, places=5)
 
     def test_the_envelope_sums_to_almost_one(self) -> None:
         """A closed-form check on the whole computation, not on one term.
@@ -258,7 +258,7 @@ class IsotopePattern(unittest.TestCase):
         Each element's M+1 term carries a factor of ``C(n, 1) = n``, the number of atoms
         that could be the heavy one. Weighting by ``min(n, max_substitutions)`` instead
         shrank it by ``n / min(n, 4)``, which left every carbon- or hydrogen-rich formula
-        far too small: caffeine came out at 0.0591 where 0.1031 is right, and
+        far too small: caffeine came out at 0.0591 where 0.1032 is right, and
         C60H122O6 at 0.0452 where 0.6653 is right. These four ratios are the closed
         form ``sum(comb(n,1) * a1 * mono**(n-1)) / prod(mono**n)``, computed
         independently of this module.
@@ -266,7 +266,7 @@ class IsotopePattern(unittest.TestCase):
 
         for formula, expected in (
             ("C6H6", 0.065584),
-            ("C8H10N4O2", 0.103051),
+            ("C8H10N4O2", 0.103212),
             ("C6H12O6", 0.068560),
             ("C9H8O4", 0.099785),
         ):
@@ -309,10 +309,10 @@ class IsotopePattern(unittest.TestCase):
         """
 
         pattern = chemistry.isotope_pattern("C2H6S")
-        self.assertAlmostEqual(pattern.envelope[0], 0.9290396, places=6)
-        self.assertAlmostEqual(pattern.m_plus_1, 0.0280729, places=6)
-        self.assertAlmostEqual(pattern.m_plus_2, 0.0418531, places=6)
-        self.assertAlmostEqual(pattern.m_plus_2 / pattern.m_plus_1, 1.4909, places=3)
+        self.assertAlmostEqual(pattern.envelope[0], 0.9284528, places=6)
+        self.assertAlmostEqual(pattern.m_plus_1, 0.0281576, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2, 0.0422465, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2 / pattern.m_plus_1, 1.5004, places=3)
 
     def test_bromine_gives_a_near_equal_pair_two_daltons_apart(self) -> None:
         """Br is the element whose M+2 approaches M+1, and it sits at +2, not +1."""
@@ -323,8 +323,8 @@ class IsotopePattern(unittest.TestCase):
 
     def test_a_single_chlorine_is_a_third_at_m_plus_two(self) -> None:
         pattern = chemistry.isotope_pattern("C6H5Cl", max_shift=6)
-        self.assertAlmostEqual(pattern.m_plus_1, 0.0464726, places=6)
-        self.assertAlmostEqual(pattern.m_plus_2, 0.2283898, places=6)
+        self.assertAlmostEqual(pattern.m_plus_1, 0.0464849, places=6)
+        self.assertAlmostEqual(pattern.m_plus_2, 0.2282028, places=6)
 
     def test_three_chlorines_produce_the_observed_poc_envelope(self) -> None:
         """The sample POC spectrum shows 180.88 : 182.88 : 184.87 ≈ 40 : 39 : 13.
@@ -381,7 +381,7 @@ class IsotopePattern(unittest.TestCase):
 
         for formula, expected in (
             ("C6H6", 0.065584),
-            ("C8H10N4O2", 0.103051),
+            ("C8H10N4O2", 0.103212),
         ):
             with self.subTest(formula=formula):
                 pattern = chemistry.isotope_pattern(formula)
@@ -528,7 +528,7 @@ class Enumeration(unittest.TestCase):
 
         old_order = list(chemistry.DEFAULT_BOUNDS)
         new_order = sorted(
-            chemistry.DEFAULT_BOUNDS, key=lambda symbol: -chemistry.ISOTOPES[symbol][0][0]
+            chemistry.DEFAULT_BOUNDS, key=lambda symbol: -chemistry.MONOISOTOPIC_MASS[symbol]
         )
         for target in (194.0812235, 223.99272):
             with self.subTest(target=target):
@@ -696,8 +696,8 @@ class AdductTable(unittest.TestCase):
 
     def _derivations(self) -> dict[str, float]:
         electron = chemistry.ELECTRON_MASS
-        hydrogen = chemistry.ISOTOPES["H"][0][0]
-        nitrogen = chemistry.ISOTOPES["N"][0][0]
+        hydrogen = chemistry.MONOISOTOPIC_MASS["H"]
+        nitrogen = chemistry.MONOISOTOPIC_MASS["N"]
         return {
             "[M]+": -electron,
             "[M+H]+": chemistry.PROTON_MASS,

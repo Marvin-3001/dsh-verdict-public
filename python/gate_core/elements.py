@@ -1,103 +1,42 @@
 """The element data every number in this plugin is computed from.
 
-Two tables, and they answer different questions:
+The periodic table is **RDKit's**, read at first use and cached; it is not a hand-written
+table. That is deliberate: a hand-maintained table has to be extended by hand, and every
+extension is a chance to introduce a wrong mass that then feeds the judgement layer.
+RDKit supplies the isotope masses, the natural abundances and the conventional atomic
+weights for every element, and the same numbers a chemistry reference gives.
 
-``ISOTOPES``
-    Mass and natural abundance of every stable isotope of the elements this plugin can
-    reason about. The tuple is ordered by **mass**, lightest first, and that order is
-    load-bearing: :func:`gate_core.chemistry.isotope_pattern` treats entry 0 as the
-    monoisotopic peak and the rest as heavy-isotope substitutions.
-    For all twelve elements here the lightest isotope is also the most abundant, so the
-    two possible readings of "monoisotopic" coincide. That is a property of this table,
-    not of chemistry in general, and it is why the table does not grow casually: add
-    iron and the lightest isotope (54Fe, 5.8 %) is no longer the most abundant one
-    (56Fe, 91.8 %), and every mass computed from it would be about 2 Da light. Until the
-    isotope envelope is generalised to put the most probable isotopologue at M+0, the
-    table stays at the elements where the two definitions agree.
+The tables are built **lazily**, so importing this module (and therefore starting the
+worker) does not require RDKit. The first calculation that needs the table raises
+:class:`ChemistryUnavailable` if it cannot be imported, which the tool layer reports as
+"the toolkit is missing" rather than as a mysterious crash.
 
-``ATOMIC_WEIGHTS``
-    Conventional atomic weights, for the average mass. These are **not** derived from
-    ``ISOTOPES``: a weighted mean over the isotope abundances here gives a different
-    number from the CIAAW conventional weight (aspirin: 180.157769 versus 180.159), and
-    the plugin reports the conventional one because that is the number a chemistry
-    reference gives for the same formula.
+Definitions, because they are easy to get wrong:
 
-``KNOWN_ELEMENTS``
-    Every element symbol, including those this table has no isotope data for. It exists
-    so a refusal can say which of two things went wrong: the input is not an element at
-    all, or it is one whose mass this table cannot supply. Those have different fixes.
+* ``ISOTOPES`` is ordered by **mass**, lightest first, so it reads like a spectrum. That
+  order is not what the monoisotopic peak is chosen by.
+* The **monoisotopic isotope is the most abundant one** (IUPAC), selected by abundance —
+  not entry 0. For iron, 54Fe (5.8 %) is lighter and 56Fe (91.8 %) is monoisotopic.
+* An isotope envelope therefore allows **negative** shifts: an isotope lighter than the
+  monoisotopic one is an M-1, M-2, … peak.
+* ``ATOMIC_WEIGHTS`` are the conventional atomic weights, which are not a weighted mean
+  over the isotope abundances here (aspirin: 180.159 versus 180.157769).
+* Elements with no naturally occurring isotope (technetium and everything past it in the
+  table) have **no** entry in ``ISOTOPES`` and no monoisotopic mass. A formula naming one
+  is refused by name, as "no isotope data", not as a syntax error.
 """
 
 from __future__ import annotations
 
 #: Identifies the element data a result was produced with.
-TABLE_VERSION = "gate-elements/1"
-
-#: Monoisotopic mass and representative natural abundance of every stable isotope this
-#: plugin knows. A tuple is ``(mass, natural abundance)``.
-#:
-#: Ordered by mass, lightest first. Abundances are IUPAC/CIAAW representative isotopic
-#: abundances, as used for theoretical isotope patterns in mass spectrometry.
-#:
-#: **Intensities are relative to the monoisotopic peak, which is itself below 100 %.**
-#: That is the standard definition and it matters: for a molecule with several chlorine
-#: atoms the monoisotopic peak is a minority species, so ``M+1 / M`` is far below the
-#: familiar "one 13C per carbon" rule of thumb. CH2Cl2, checked as a unit test, gives
-#: M+1 = 1.1 % and M+2 = 10.8 % of M — not 6.4 % and 63 %.
-ISOTOPES: dict[str, tuple[tuple[float, float], ...]] = {
-    "H": ((1.0078250319, 0.999885), (2.0141017779, 0.000115)),
-    "C": ((12.0, 0.9893), (13.00335483507, 0.0107)),
-    "N": ((14.0030740052, 0.99636), (15.0001088989, 0.00364)),
-    "O": (
-        (15.9949146221, 0.99757),
-        (16.99913150, 0.00038),
-        (17.9991604, 0.00205),
-    ),
-    "P": ((30.97376151, 1.0),),
-    "S": (
-        (31.97207069, 0.9499),
-        (32.97145850, 0.0075),
-        (33.96786683, 0.0425),
-        (35.96708088, 0.0001),
-    ),
-    "F": ((18.99840320, 1.0),),
-    "Cl": ((34.96885271, 0.7576), (36.96590260, 0.2424)),
-    "Br": ((78.9183376, 0.5069), (80.9162906, 0.4931)),
-    "I": ((126.904468, 1.0),),
-    "Si": (
-        (27.9769265327, 0.922297),
-        (28.97649472, 0.046832),
-        (29.97377022, 0.030872),
-    ),
-    "Na": ((22.98976928, 1.0),),
-}
-
-#: Conventional atomic weights (IUPAC/CIAAW), in the precision this table carries.
-#:
-#: Three decimal places for most elements is not enough to reproduce an exact mass —
-#: that is what :data:`ISOTOPES` is for — and it is enough for the average mass, which
-#: is a quantity of three or four significant figures by nature.
-ATOMIC_WEIGHTS: dict[str, float] = {
-    "H": 1.008,
-    "C": 12.011,
-    "N": 14.007,
-    "O": 15.999,
-    "P": 30.974,
-    "S": 32.067,
-    "F": 18.998,
-    "Cl": 35.453,
-    "Br": 79.904,
-    "I": 126.904,
-    "Si": 28.086,
-    "Na": 22.99,
-}
+TABLE_VERSION = "rdkit-periodic-table/1"
 
 #: Every element symbol the IUPAC periodic table defines, in atomic-number order.
 #:
-#: Kept so a formula naming an element outside :data:`ISOTOPES` is refused by name
-#: ("this table has no isotope data for Fe") rather than as a syntax error ("not an
-#: element"). The two answers have different fixes, and collapsing them would send a
-#: reader looking for a typo that is not there.
+#: Kept static rather than read from RDKit so the "not an element at all" refusal works
+#: without the toolkit: ``Xx`` is rejected as a typo before anything is imported, while
+#: ``Tc`` (a real element with no natural isotope) is rejected by name after the table
+#: is read.
 KNOWN_ELEMENTS: tuple[str, ...] = (
     "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
     "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar", "K", "Ca",
@@ -115,6 +54,211 @@ KNOWN_ELEMENTS: tuple[str, ...] = (
 
 _KNOWN = frozenset(KNOWN_ELEMENTS)
 
+#: Highest isotope mass number probed when reading an element's isotopes.
+#:
+#: The heaviest naturally occurring nuclide is well below this; indices past the last
+#: real isotope answer with a zero mass, which is how the probe stops.
+MAX_ISOTOPE_MASS_NUMBER = 300
+
+#: Below this natural abundance an isotope is not treated as naturally occurring. RDKit
+#: reports a zero abundance for elements with no stable isotope (technetium, promethium,
+#: and everything past uranium in practice), and those must not produce a monoisotopic
+#: mass.
+MIN_NATURAL_ABUNDANCE = 1e-9
+
+
+class ChemistryUnavailable(RuntimeError):
+    """The chemistry toolkit is not importable in this interpreter.
+
+    A distinct type so the tool layer can say "RDKit is missing" instead of reporting an
+    internal crash, and so a caller can tell "this machine cannot compute masses" from
+    "this formula is wrong".
+    """
+
+
+def _toolkit():
+    """Import and return ``rdkit.Chem``, or raise :class:`ChemistryUnavailable`."""
+
+    try:
+        from rdkit import Chem
+    except Exception as error:  # noqa: BLE001 - any import failure means the same thing
+        raise ChemistryUnavailable(
+            "dsh-gate computes masses and isotope patterns with RDKit, which is not "
+            "importable in this interpreter. Install it with "
+            "`pip install -r requirements.txt` (rdkit is listed there). "
+            f"The import failed with: {error}"
+        ) from error
+    return Chem
+
+
+def toolkit_available() -> bool:
+    """Report whether the chemistry toolkit can be imported, without raising."""
+
+    try:
+        _toolkit()
+    except ChemistryUnavailable:
+        return False
+    return True
+
+
+def toolkit_version() -> str:
+    """The toolkit version a result was produced with, e.g. ``2026.03.6``."""
+
+    _toolkit()
+    import rdkit
+
+    return str(rdkit.__version__)
+
+
+def select_monoisotopic(isotopes: tuple[tuple[float, float], ...]) -> tuple[float, float]:
+    """The monoisotopic isotope of one element: the **most abundant** one.
+
+    This is the IUPAC definition. It is deliberately not "the first entry": the table is
+    sorted by mass so the envelope reads left to right, and for an element whose lightest
+    isotope is a minority species those two rules give different answers.
+    """
+
+    return max(isotopes, key=lambda isotope: isotope[1])
+
+
+class _LazyTable(dict):
+    """A dict whose contents are built on first use.
+
+    Subclassing ``dict`` rather than wrapping a mapping keeps every existing call site
+    (``ISOTOPES[symbol]``, ``.items()``, ``len()``) working unchanged, while deferring
+    the RDKit import until a number is actually needed. Mutating the table marks it
+    loaded, so a test that substitutes a fake element does not get overwritten by the
+    real table on the next read.
+    """
+
+    def __init__(self, factory):
+        super().__init__()
+        self._factory = factory
+        self._loaded = False
+
+    def _load(self) -> None:
+        if not self._loaded:
+            super().update(self._factory())
+            self._loaded = True
+
+    def __getitem__(self, key):
+        self._load()
+        return super().__getitem__(key)
+
+    def __iter__(self):
+        self._load()
+        return super().__iter__()
+
+    def __len__(self):
+        self._load()
+        return super().__len__()
+
+    def __contains__(self, key):
+        self._load()
+        return super().__contains__(key)
+
+    def __repr__(self):
+        self._load()
+        return super().__repr__()
+
+    def get(self, key, default=None):
+        self._load()
+        return super().get(key, default)
+
+    def items(self):
+        self._load()
+        return super().items()
+
+    def keys(self):
+        self._load()
+        return super().keys()
+
+    def values(self):
+        self._load()
+        return super().values()
+
+    def copy(self):
+        self._load()
+        return super().copy()
+
+    def update(self, *args, **kwargs):
+        self._loaded = True
+        super().update(*args, **kwargs)
+
+    def __setitem__(self, key, value):
+        self._loaded = True
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key):
+        self._loaded = True
+        super().__delitem__(key)
+
+    def clear(self):
+        self._loaded = True
+        super().clear()
+
+
+def _build_isotopes() -> dict[str, tuple[tuple[float, float], ...]]:
+    """Read every element's naturally occurring isotopes from the toolkit.
+
+    The result is ``symbol -> ((mass, abundance_fraction), …)`` ordered by mass. An
+    element with no naturally occurring isotope is left out of the table entirely, which
+    is what makes the "no isotope data" refusal at parse time possible.
+    """
+
+    Chem = _toolkit()
+    table = Chem.GetPeriodicTable()
+    result: dict[str, tuple[tuple[float, float], ...]] = {}
+    for atomic_number in range(1, len(KNOWN_ELEMENTS) + 1):
+        symbol = table.GetElementSymbol(atomic_number)
+        entries: list[tuple[float, float]] = []
+        for mass_number in range(1, MAX_ISOTOPE_MASS_NUMBER + 1):
+            mass = table.GetMassForIsotope(atomic_number, mass_number)
+            if mass <= 0.0:
+                continue
+            abundance = table.GetAbundanceForIsotope(atomic_number, mass_number) / 100.0
+            if abundance <= MIN_NATURAL_ABUNDANCE:
+                continue
+            entries.append((float(mass), float(abundance)))
+        if entries:
+            entries.sort()
+            result[symbol] = tuple(entries)
+    return result
+
+
+def _build_monoisotopic_isotopes() -> dict[str, tuple[float, float]]:
+    return {symbol: select_monoisotopic(entries) for symbol, entries in ISOTOPES.items()}
+
+
+def _build_monoisotopic_mass() -> dict[str, float]:
+    return {symbol: isotope[0] for symbol, isotope in MONOISOTOPIC_ISOTOPES.items()}
+
+
+def _build_atomic_weights() -> dict[str, float]:
+    Chem = _toolkit()
+    table = Chem.GetPeriodicTable()
+    return {
+        table.GetElementSymbol(atomic_number): float(table.GetAtomicWeight(atomic_number))
+        for atomic_number in range(1, len(KNOWN_ELEMENTS) + 1)
+    }
+
+
+#: Monoisotopic mass and representative natural abundance of every stable isotope the
+#: toolkit knows: ``symbol -> ((mass, abundance_fraction), …)``, ordered by mass.
+ISOTOPES: dict[str, tuple[tuple[float, float], ...]] = _LazyTable(_build_isotopes)
+
+#: Per element, the isotope the monoisotopic mass and the envelope's M+0 are based on.
+MONOISOTOPIC_ISOTOPES: dict[str, tuple[float, float]] = _LazyTable(
+    _build_monoisotopic_isotopes
+)
+
+#: Per element, the mass of :data:`MONOISOTOPIC_ISOTOPES`. Its own table because the
+#: enumeration's mass budget asks for it once per visited node.
+MONOISOTOPIC_MASS: dict[str, float] = _LazyTable(_build_monoisotopic_mass)
+
+#: Conventional atomic weights, for the average mass.
+ATOMIC_WEIGHTS: dict[str, float] = _LazyTable(_build_atomic_weights)
+
 
 def is_element(symbol: str) -> bool:
     """Report whether ``symbol`` is an element symbol at all."""
@@ -123,12 +267,12 @@ def is_element(symbol: str) -> bool:
 
 
 def has_isotope_data(symbol: str) -> bool:
-    """Report whether :data:`ISOTOPES` carries this element."""
+    """Report whether the toolkit has naturally occurring isotopes for this element."""
 
     return symbol in ISOTOPES
 
 
 def has_atomic_weight(symbol: str) -> bool:
-    """Report whether :data:`ATOMIC_WEIGHTS` carries this element."""
+    """Report whether the toolkit has a conventional atomic weight for this element."""
 
     return symbol in ATOMIC_WEIGHTS

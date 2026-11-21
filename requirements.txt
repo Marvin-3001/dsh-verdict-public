@@ -8,6 +8,7 @@ numpy==2.4.6
 pydantic==2.13.5
 pydantic_core==2.46.5
 pymzml==2.6.1
+rdkit==2026.3.6
 regex==2026.9.10
 tenacity==9.1.4
 truststore==0.10.4

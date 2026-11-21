@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from gate_core import candidates, chemistry, shaping
+from gate_bridge import ops
 from gate_core.formula_syntax import (
     CHARGE_TAKEN_FROM_COUNT_DIGITS,
     Formula,
@@ -80,12 +81,18 @@ class Refusals(unittest.TestCase):
         self.assertIn("unknown element", str(caught.exception))
 
     def test_a_real_element_without_table_data_says_so(self) -> None:
-        """The fix is different from a typo, so the answer must be different."""
+        """An element with no naturally occurring isotope is not a typo, and must not look like one."""
 
         with self.assertRaises(FormulaSyntaxError) as caught:
-            Formula.parse("Ca(OH)2")
+            Formula.parse("Tc")
         self.assertEqual(caught.exception.code, "ELEMENT_WITHOUT_ISOTOPE_DATA")
-        self.assertIn("Ca", str(caught.exception))
+        self.assertIn("Tc", str(caught.exception))
+
+    def test_an_element_the_toolkit_has_is_accepted(self) -> None:
+        """Calcium used to be refused by name; with the toolkit table it is a composition."""
+
+        species = Formula.parse("Ca(OH)2")
+        self.assertEqual(species.as_dict, {"Ca": 1, "H": 2, "O": 2})
 
     def test_isotope_labels_and_multipliers_are_named(self) -> None:
         for text, code in (("D2O", "ISOTOPE_LABEL_UNSUPPORTED"), ("2H2O", "MULTIPLIER_UNSUPPORTED")):
@@ -133,6 +140,36 @@ class RdbeApplicability(unittest.TestCase):
 class Masses(unittest.TestCase):
     def test_the_average_mass_is_the_conventional_weight(self) -> None:
         self.assertAlmostEqual(chemistry.average_mass("C9H8O4"), 180.159, places=3)
+
+    def test_the_monoisotopic_isotope_is_the_most_abundant_one(self) -> None:
+        """The IUPAC definition, not "the first entry in the mass-ordered table"."""
+
+        for symbol, isotopes in chemistry.ISOTOPES.items():
+            expected = max(isotopes, key=lambda isotope: isotope[1])
+            self.assertEqual(chemistry.MONOISOTOPIC_ISOTOPES[symbol], expected, symbol)
+
+    def test_the_monoisotopic_mass_is_the_most_abundant_isotope(self) -> None:
+        """Iron: the lightest isotope is 54Fe, but the monoisotopic one is 56Fe."""
+
+        self.assertAlmostEqual(chemistry.monoisotopic_mass("Fe"), 55.9349375, places=6)
+        self.assertAlmostEqual(chemistry.average_mass("Fe"), 55.845, places=3)
+
+    def test_an_isotope_lighter_than_the_monoisotopic_one_is_a_negative_shift(self) -> None:
+        """Iron's 54Fe is two neutrons below 56Fe, so the envelope has an M-2 peak."""
+
+        pattern = chemistry.isotope_pattern("Fe", max_shift=2)
+        self.assertAlmostEqual(pattern.envelope.get(-2, 0.0), 0.05845, places=4)
+        self.assertAlmostEqual(pattern.envelope.get(-1, 0.0), 0.0, places=12)
+        self.assertAlmostEqual(pattern.envelope.get(0, 0.0), 0.91754, places=4)
+        self.assertAlmostEqual(pattern.m_plus_1, 0.02119, places=4)
+
+    def test_the_tool_reports_the_negative_peaks_not_only_m_plus_one_two(self) -> None:
+        value = ops.op_formula({"formula": "Fe"})
+        self.assertEqual(value["toolkit"], chemistry.toolkit_version())
+        entry = value["results"][0]
+        envelope = {peak["shift"]: peak["relativeToM0"] for peak in entry["isotopeEnvelope"]}
+        self.assertAlmostEqual(envelope[-2], 0.05845 / 0.91754, places=4)
+        self.assertAlmostEqual(envelope[1], 0.02119 / 0.91754, places=4)
 
     def test_a_charged_composition_keeps_both_forms(self) -> None:
         self.assertAlmostEqual(
