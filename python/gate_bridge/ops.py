@@ -221,8 +221,8 @@ def _spectrum_args(args: dict[str, Any]) -> dict[str, Any]:
         "retention_time_min": args.get("retentionTimeMin"),
         "ms_level": args.get("readMsLevel"),
     }
-    if args.get("mode") is not None:
-        selected["mode"] = args["mode"]
+    if args.get("scanMode") is not None:
+        selected["mode"] = args["scanMode"]
     if args.get("windowMin") is not None:
         selected["window_min"] = float(args["windowMin"])
     if args.get("mergeTolerance") is not None:
