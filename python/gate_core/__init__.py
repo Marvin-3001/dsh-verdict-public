@@ -1,4 +1,4 @@
-"""dsh-gate's deterministic core.
+"""dsh-verdict's deterministic core.
 
 Every module here is pure standard library except :mod:`gate_core.spectrum`'s
 optional mzML backend. Nothing in this package touches the network: the network
@@ -16,4 +16,4 @@ from __future__ import annotations
 
 __all__ = ["__version__"]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

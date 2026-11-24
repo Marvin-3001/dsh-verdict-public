@@ -1,4 +1,4 @@
-# dsh-gate
+# dsh-verdict
 
 把一个**已存在的候选集**交给 [TypeSafe](https://docs.typesafe.ai) 的 Jev 模型逐个判定，产出可复现的
 判定档案 —— 作为工具提供给 [DeepSeek Harness](https://github.com/deepseek-ai)。
@@ -6,10 +6,11 @@
 它回答的是谱图分析里通常被跳过的一步：**这个候选该不该信**。判断依据不是模型自己的印象，而是本插件
 先算好的数字（质量误差、RDBE、理论同位素包络）；Jev 只判断这些已算好的值在给定情境下是否可接受。
 
-同一套代码还提供两个**纯本地**入口，不需要 key、不触网、不调模型：
+同一个化学内核还提供**两族工具**：`verdict_*` 是判定链（会改变结论），`formula_*` 是确定性事实
+（只算，不判定）。后者不需要 key、不触网、不调模型：
 
-- **正向** `gate_formula`：一个式子（或一批式子）→ 组成、单同位素质量、平均质量、净电荷、RDBE、理论同位素；
-- **反向** `gate_enumerate`：一个观测 m/z 加一个质量精度 → 可能的元素组成、每个组成的质量误差与同位素。
+- **正向** `formula_describe`：一个式子（或一批式子）→ 组成、单同位素质量、平均质量、净电荷、RDBE、理论同位素；
+- **反向** `formula_enumerate`：一个观测 m/z 加一个质量精度 → 可能的元素组成、每个组成的质量误差与同位素。
 
 它们与判定路径用的是同一份常量与同一组函数，所以这里报出的质量就是候选被判定时用的质量。
 
@@ -24,24 +25,24 @@
 
 | 工具 | 作用 | 触网 | 需要 key |
 |---|---|---|---|
-| `gate_check` | 只体检：key、SDK、端点可达性、输出目录可写性、是否配了质量精度、**化学工具箱（RDKit）**。**从不修复任何设置**。可达性用一次未认证请求探测（不带凭据），`probeEndpoint=false` 可关闭。探测**每次重建 HTTP 连接器**（之后设置的代理能被看见），并报出拿到的状态码与所经代理：返回 451（地区/策略拒绝）或 407（代理要凭据）时判为**不可用**，而不是"可达" | 仅此一次探测（可关） | 否 |
-| `gate_prepare` | **只整形，不发送、不落盘**：产出 `gate_judge` 会发出的 state 与 questions，以及 token 预算。它**接受但忽略** `outputDir`（只有 `gate_judge` 会把 run 存档） | **否** | **否** |
-| `gate_judge` | 主流程：整形 → 调用 Jev → 排序 → 落盘档案 → 渲染报告 | 是 | 是 |
-| `gate_read` | 只重读一份已有档案并重新渲染报告（不调用 API、不重新判定） | 否 | 否 |
-| `gate_formula` | 式子（可批量，上限 20）→ Hill 式、逐组分组成、净电荷、中性/离子单同位素质量（按 IUPAC 取最丰同位素）、平均质量、RDBE（不可定义时缺席并说明）、理论同位素包络（M+1/M+2 的绝对概率与相对 M+0 的比值，以及更轻同位素产生的 M−2/M，如 Fe） | 否 | 否 |
-| `gate_enumerate` | 观测 m/z + 质量精度（+ 加合物、元素范围）→ 候选组成、质量误差、RDBE、理论同位素，并报出实际搜索的范围与各过滤器的计数 | 否 | 否 |
+| `verdict_doctor` | **排障体检**：key、SDK、化学工具箱（RDKit）、输出目录可写性、是否配了质量精度；可达性用一次未认证请求探测（`probeEndpoint=false` 可关）。**从不修复任何设置**。**调用失败时用它，不是每次必跑** | 仅此一次探测（可关） | 否 |
+| `verdict_preview` | **免费入口**：只整形，不发送、不落盘；产出 `verdict_judge` 会发出的 state 与 questions，以及 token 预算。它**接受但忽略** `outputDir`（只有 `verdict_judge` 会把 run 存档） | **否** | **否** |
+| `verdict_judge` | **付费**主流程：整形 → 调用 Jev → 排序 → 落盘档案 → 渲染报告。先跑 `verdict_preview` 看它要发什么 | 是 | 是 |
+| `verdict_report` | 只重读一份已有档案并重新渲染报告（不调用 API、不重新判定） | 否 | 否 |
+| `formula_describe` | 式子（可批量，上限 20）→ Hill 式、逐组分组成、净电荷、中性/离子单同位素质量（按 IUPAC 取最丰同位素）、平均质量、RDBE（不可定义时缺席并说明）、理论同位素包络（M+1/M+2 的绝对概率与相对 M+0 的比值，以及更轻同位素产生的 M−2/M，如 Fe） | 否 | 否 |
+| `formula_enumerate` | 观测 m/z + 质量精度（+ 加合物、元素范围）→ 候选组成、质量误差、RDBE、理论同位素，并报出实际搜索的范围与各过滤器的计数 | 否 | 否 |
 
-建议从 `gate_check` 或 `gate_formula` 开始：两者都不花钱、不触网、不需要 key。要把整形结果看全
-（算了哪些数字、生成了哪些问题、用了多少预算）用 `gate_prepare`。
+推荐路径：先跑 `verdict_preview`（免费、不触网）看整形；要算质量或组成用 `formula_describe` /
+`formula_enumerate`（也免费）。`verdict_judge` 会真发请求、可能计费；`verdict_doctor` 只在调用失败时用。
 
 ## 正向与反向入口
 
-`gate_formula` 的参数是 `formula`（一个）**或** `formulas`（一批，上限 20），外加可选的 `adduct`：
+`formula_describe` 的参数是 `formula`（一个）**或** `formulas`（一批，上限 20），外加可选的 `adduct`：
 
 ```text
-gate_formula formula=C9H8O4
-gate_formula formulas=["C2H6O.H2O","[C13H26NO2]+","Ca(OH)2","Tc"]
-gate_formula formula=C2H6O adduct=[M+H]+
+formula_describe formula=C9H8O4
+formula_describe formulas=["C2H6O.H2O","[C13H26NO2]+","Ca(OH)2","Tc"]
+formula_describe formula=C2H6O adduct=[M+H]+
 ```
 
 - 元素表来自 RDKit：`Ca(OH)2` 能解析并给出 `CaH2O2`；`Tc`（没有天然同位素）按名拒绝。括号、多组分、
@@ -54,11 +55,11 @@ gate_formula formula=C2H6O adduct=[M+H]+
 - RDBE 只在有定义的元素集上计算（C、H、N、O、S、P、Si 与卤素）；含金属的式子**不猜**，返回缺席并
   写明原因。P 按三价计，这条约定写在结果的 `rdbeConvention` 里。
 
-`gate_enumerate` 的参数是 `precursorMz`（必需）、`precisionPpm`（缺省用部署配置）、`adduct`（缺省
+`formula_enumerate` 的参数是 `precursorMz`（必需）、`precisionPpm`（缺省用部署配置）、`adduct`（缺省
 `[M+H]+`）、`bounds`、`requireIntegerRdbe`、`limit`（默认 20）与 `outputDir`：
 
 ```text
-gate_enumerate precursorMz=300.1234 precisionPpm=5 bounds={"C":[1,40],"H":[0,80],"N":[0,8],"O":[0,12],"P":[0,2],"S":[0,2],"F":[0,0],"Cl":[0,0],"Br":[0,0],"I":[0,0],"Si":[0,0],"Na":[0,0]}
+formula_enumerate precursorMz=300.1234 precisionPpm=5 bounds={"C":[1,40],"H":[0,80],"N":[0,8],"O":[0,12],"P":[0,2],"S":[0,2],"F":[0,0],"Cl":[0,0],"Br":[0,0],"I":[0,0],"Si":[0,0],"Na":[0,0]}
 ```
 
 - `bounds` 是**叠加**在内置范围上的：没提到的元素保持默认，`[0,0]` 才是排除。所以想只搜
@@ -69,15 +70,15 @@ gate_enumerate precursorMz=300.1234 precisionPpm=5 bounds={"C":[1,40],"H":[0,80]
 - 组成里含 RDBE 不可定义的元素时，该组成仍然列出、`rdbe` 缺席——工具给出的是"范围内有哪些组成"，
   不是通过可信性过滤的候选集。判定路径的默认相反：它把这类组成丢掉并计数。
 - 候选表（M+1/M+2、`rdbe_unsupported`）落 `<outputDir>/enumerations/<时间戳>-<ns>.csv`；
-  **候选的完整包络（含 M−2）目前只有 `gate_formula` 提供**，见"已知限制"。
+  **候选的完整包络（含 M−2）目前只有 `formula_describe` 提供**，见"已知限制"。
 
 ## 准备清单
 
 | # | 需要什么 | 谁提供 |
 |---|---|---|
-| 1 | **TypeSafe API key** | 在 [console.typesafe.ai](https://console.typesafe.ai) 申请。没有 key 时除 `gate_judge` 外全部可用 |
+| 1 | **TypeSafe API key** | 在 [console.typesafe.ai](https://console.typesafe.ai) 申请。没有 key 时除 `verdict_judge` 外全部可用 |
 | 2 | **Python 3.11+** | 你的环境 |
-| 3 | **RDKit（必需）** | 在 `requirements.txt` 里。周期表、同位素质量/丰度与原子量都来自它；缺了它 `gate_check` 报 fail，化学入口报 `TOOLKIT_UNAVAILABLE`，不会退回一份手写表 |
+| 3 | **RDKit（必需）** | 在 `requirements.txt` 里。周期表、同位素质量/丰度与原子量都来自它；缺了它 `verdict_doctor` 报 fail，化学入口报 `TOOLKIT_UNAVAILABLE`，不会退回一份手写表 |
 | 4 | **DeepSeek Harness**（`dsh`）以及一个 profile | 你的环境 |
 | 5 | 可选：`typesafe-sdk`、`pymzML` | 都写在 `requirements.txt` 里。不装 SDK 就退回官方文档化的 HTTP 端点（只用标准库）；不装 `pymzML` 就只支持峰表 CSV |
 
@@ -89,19 +90,19 @@ gate_enumerate precursorMz=300.1234 precisionPpm=5 bounds={"C":[1,40],"H":[0,80]
 dsh plugin --profile <profile> add <本仓库目录>
 ```
 
-再把 `dsh-gate` 加进该 profile `package.json` 的 `dsh.profile.bundles`：
+再把 `dsh-verdict` 加进该 profile `package.json` 的 `dsh.profile.bundles`：
 
 ```json
-"dsh": { "profile": { "bundles": [ "...", "dsh-gate" ] } }
+"dsh": { "profile": { "bundles": [ "...", "dsh-verdict" ] } }
 ```
 
 两步都需要：只做前者，依赖链接正确但插件不会被加载；只做后者，`dsh` 启动会报
-`cannot resolve profile bundle "dsh-gate"`。**新增 bundle 需要重启 `dsh web` 才生效。**
+`cannot resolve profile bundle "dsh-verdict"`。**新增 bundle 需要重启 `dsh web` 才生效。**
 
 安装后可先验证组合，不必重启：
 
 ```powershell
-dsh --profile <profile> --dump-config | Select-String -Pattern 'id: gate' -Context 0,12
+dsh --profile <profile> --dump-config | Select-String -Pattern 'id: verdict' -Context 0,12
 ```
 
 本插件**不发布到 npm，只以 git 仓库分发**（`package.json` 里是 `"private": true`）：
@@ -134,7 +135,7 @@ python3 -m venv .venv
 & .\.venv\Scripts\python.exe -c "import pymzml; print('pymzml ok')"
 ```
 
-任一个报 `ModuleNotFoundError` 插件仍可用（分别退回 HTTP 端点、或只支持峰表 CSV），`gate_check`
+任一个报 `ModuleNotFoundError` 插件仍可用（分别退回 HTTP 端点、或只支持峰表 CSV），`verdict_doctor`
 会相应报 warn 而不是 fail。
 
 ### 3. 配置 API key
@@ -163,8 +164,8 @@ Copy-Item .env.example .env
 `SYSTEMONE_*` 是正式键名；旧写法 `TYPESAFE_MODEL` / `TYPESAFE_BASE_URL` / `TYPESAFE_API_KEY`
 仍然会被读取，不必立刻改。
 
-配置完成后运行 `gate_check`。它只报告，不修改任何设置；没有 key 时会说明只有 `gate_judge`
-会失败，其余三个工具照常工作。报告里的 `model_source` / `base_url_source` / `api_key_source`
+配置完成后运行 `verdict_doctor`。它只报告，不修改任何设置；没有 key 时会说明只有 `verdict_judge`
+会失败，其余五个工具照常工作。报告里的 `model_source` / `base_url_source` / `api_key_source`
 三个字段会写明每个值是**从哪一层**来的——切换后先看这三个字段，不要只看自己设没设。
 
 **切换判定后端（托管 Jev ↔ 自建 Jev 兼容服务）**：见下文
@@ -175,7 +176,7 @@ Copy-Item .env.example .env
 bundle 层只提供与机器无关的默认值，每台机器不同的值写在 profile 的 `cordis.patch.yml`：
 
 ```yaml
-- id: gate
+- id: verdict
   config:
     pythonPath: <本仓库目录>/.venv/Scripts/python.exe
     precisionPpm: 3          # 仅精确质量数据；单位分辨率数据请勿设置
@@ -195,7 +196,7 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 | `maxPeaks` | `20` | state 中的峰数上限；设置文件里的 `SYSTEMONE_MAX_PEAKS` 优先 |
 | `maxCandidatesPerRequest` | `10` | 单次请求打包的候选数；设置文件里的 `SYSTEMONE_MAX_CANDIDATES_PER_REQUEST` 优先 |
 | `maxCandidatesTotal` | `40` | 候选集总上限，超出即截断并在报告中写明；设置文件里的 `SYSTEMONE_MAX_CANDIDATES_TOTAL` 优先 |
-| `outputDir` | 调用会话工作区的 `output/dsh-gate`；调用不属于任何会话时不发送该键 | 产物根目录（本插件自己的那一层） |
+| `outputDir` | 调用会话工作区的 `output/dsh-verdict`；调用不属于任何会话时不发送该键 | 产物根目录（本插件自己的那一层） |
 | `graceMs` | `5000` | worker 进程树终止宽限，毫秒 |
 | `autoTuneEnv` | `false` | 仅声明意图，未实现：插件不修改你的环境 |
 
@@ -211,14 +212,14 @@ answer 带 `type` 与 `choice`/`noul`/`score`）。托管 Jev 与自建的
 文件**：
 
 ```powershell
-# dsh-gate/.env.jev  —— 托管
+# dsh-verdict/.env.jev  —— 托管
 #   SYSTEMONE_BASE_URL=https://api.typesafe.ai
 #   SYSTEMONE_MODEL=jev-latest
 #   SYSTEMONE_API_KEY=<托管 key>
 #   SYSTEMONE_TIMEOUT_MS=60000
 #   SYSTEMONE_RUN_TIMEOUT_MS=600000
 #   SYSTEMONE_MAX_CANDIDATES_PER_REQUEST=10
-# dsh-gate/.env.laya —— 自建（示例端口 8181）
+# dsh-verdict/.env.laya —— 自建（示例端口 8181）
 #   SYSTEMONE_BASE_URL=http://127.0.0.1:8181
 #   SYSTEMONE_MODEL=english
 #   SYSTEMONE_API_KEY=<与该服务启动时的 LAYA_API_KEY 逐字一致>
@@ -238,9 +239,9 @@ Copy-Item .env.jev  .env      # 切回托管
 
 自建后端第一次接入前，按顺序验三件事，**不要只看"我设了变量"**：
 
-1. `gate_check` —— `base_url` / `model` 已翻转，且 `model_source` / `base_url_source` 指到你期待的层；
-2. `gate_prepare <样本>` —— 不联网，确认问题数与候选数合预期（每候选 3 个问题，加上 2 个全局问题）；
-3. `gate_judge <样本>` —— 档案 `result.json` 里的 `model` 是**后端自报**的名字；同时该后端自己的
+1. `verdict_doctor` —— `base_url` / `model` 已翻转，且 `model_source` / `base_url_source` 指到你期待的层；
+2. `verdict_preview <样本>` —— 不联网，确认问题数与候选数合预期（每候选 3 个问题，加上 2 个全局问题）；
+3. `verdict_judge <样本>` —— 档案 `result.json` 里的 `model` 是**后端自报**的名字；同时该后端自己的
    日志里出现一条 `POST /v1/systemone`。
 
 
@@ -270,23 +271,23 @@ rank,match,reverse_match,probability,name,cas,formula,mw,library,library_id,rete
 ### 命令
 
 ```
-gate_check
+verdict_doctor
 
 # 先看整形结果（不花钱、不触网）
-gate_prepare  source=<峰表 CSV 或 mzML>  hitTable=<候选表 CSV>  precursorMz=300.1234
+verdict_preview  source=<峰表 CSV 或 mzML>  hitTable=<候选表 CSV>  precursorMz=300.1234
 
 # 判定，候选来自候选表
-gate_judge    source=<峰表 CSV 或 mzML>  hitTable=<候选表 CSV>  precursorMz=300.1234  precisionPpm=3
+verdict_judge    source=<峰表 CSV 或 mzML>  hitTable=<候选表 CSV>  precursorMz=300.1234  precisionPpm=3
 
 # 判定，候选从母离子枚举
-gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
+verdict_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
 ```
 
-重读一份已有档案用 `gate_read resultPath=<...>/output/dsh-gate/results/<run>.result.json`。
+重读一份已有档案用 `verdict_report resultPath=<...>/output/dsh-verdict/results/<run>.result.json`。
 
 ### 参数
 
-下表是 `gate_prepare` 与 `gate_judge` **共用**的一组参数（同一份 schema，两个工具的参数面不会
+下表是 `verdict_preview` 与 `verdict_judge` **共用**的一组参数（同一份 schema，两个工具的参数面不会
 漂移）。其中只有 `source` 是必需的，其余都可省略：
 
 | 参数 | 说明 |
@@ -299,31 +300,31 @@ gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
 | `enumerateCandidates` | 强制（`true`）或禁止（`false`）枚举源。默认只在未提供 `hitTable` 时运行 |
 | `requireIntegerRdbe` | 只保留 RDBE 为整数的枚举候选（闭壳中性分子）。自由基离子应关闭 |
 | `bounds` | 枚举源的元素范围，`{"C": [1, 40], "H": [0, 80], …}`，值是两整数数组。**叠加**在内置范围上：漏写的元素保持默认，`[0, 0]` 表示排除该元素。枚举撞访问预算时**要靠它收窄**——成本由元素个数与范围决定、**不由容差决定**。它是"这个样品里可能有什么元素"的陈述，不是调参项：范围过窄会**静默丢掉真解**。实际使用的范围会写进 state 与参数快照 |
-| `retentionTimeMin` `msLevel` `mode` `windowMin` `mergeTolerance` | mzML 选谱参数；`nearest` / `apex` / `window` 三种模式的含义见参数说明 |
+| `retentionTimeMin` `readMsLevel` `mode` `windowMin` `mergeTolerance` | mzML 选谱参数；`nearest` / `apex` / `window` 三种模式的含义见参数说明 |
 | `maxPeaks` `maxCandidatesTotal` | 预算控制，覆盖配置表里的同名键 |
 | `model` | 本次调用用的模型 ID，覆盖配置表的 `model`；响应里回报的版本才是写进档案的那个 |
-| `outputDir` | 产物根目录。**`gate_judge`、`gate_read`、`gate_formula`（批量时）与 `gate_enumerate` 用它**；**`gate_prepare` 接受但忽略它**（见下）。相对路径按会话工作区解析 |
+| `outputDir` | 产物根目录。**`verdict_judge`、`verdict_report`、`formula_describe`（批量时）与 `formula_enumerate` 用它**；**`verdict_preview` 接受但忽略它**（见下）。相对路径按会话工作区解析 |
 
-`gate_judge` 另有 `maxCandidatesPerRequest`（单次请求打包的候选数，默认取配置表里的值）；
-`gate_read` 的参数是上面表里的 `outputDir`，加上它自己的 `resultPath`（必需）与 `runId`。
+`verdict_judge` 另有 `maxCandidatesPerRequest`（单次请求打包的候选数，默认取配置表里的值）；
+`verdict_report` 的参数是上面表里的 `outputDir`，加上它自己的 `resultPath`（必需）与 `runId`。
 
 `outputDir` 的取值顺序是：**本次调用传入的参数 → 配置里 pin 的值 → 会话工作区的
-`output/dsh-gate`**。**没有会话**（例如直接驱动 worker）时三档都取不到，插件就不发 `outputDir`：
-此时 `gate_judge` 落到 worker 自己的工作目录，`gate_read` 不写报告文件（markdown 仍在返回值里）。
+`output/dsh-verdict`**。**没有会话**（例如直接驱动 worker）时三档都取不到，插件就不发 `outputDir`：
+此时 `verdict_judge` 落到 worker 自己的工作目录，`verdict_report` 不写报告文件（markdown 仍在返回值里）。
 
-`gate_check` 的参数自成一套（它只体检、不整形）：
+`verdict_doctor` 的参数自成一套（它只体检、不整形）：
 
 | 参数 | 说明 |
 |---|---|
 | `precisionPpm` | 只针对本次检查的质量精度，覆盖配置表里的值 |
-| `outputDir` | 换一个目录去试写（默认探调用会话工作区的 `output/dsh-gate`） |
+| `outputDir` | 换一个目录去试写（默认探调用会话工作区的 `output/dsh-verdict`） |
 | `probeEndpoint` | `false` 则跳过那次未认证可达性探测，整个检查不触网 |
 | `model` | 本次检查回报的模型 ID，覆盖配置表里的值 |
 
 **可达 ≠ 可判定。** 可达性那一项的 `facts` 记着这次探测的 `httpStatus`、所经代理（凭据已抹去）与本部署真正会用的传输（`transport`）。451（地区/策略拒绝）与 407（代理要凭据）判 `fail`；404 与 5xx 判 `warn`；2xx 与 401/403 判 `ok`（401/403 说明网络是通的，key 的问题是同一份报告里的另一项）。探针固定走标准库，而装了 SDK 的部署发判定走 SDK —— 两者不是同一条路径，`facts.transport` 就是用来标明这一点的。
 
-**`gate_prepare` 的 `outputDir` 是"接受但忽略"，不是"不需要传"。** 它为了与 `gate_judge` 共用
-同一份 schema 而保留这个参数，传进去不会报错、也不会写任何文件 —— 预演落盘的工具是 `gate_judge`。
+**`verdict_preview` 的 `outputDir` 是"接受但忽略"，不是"不需要传"。** 它为了与 `verdict_judge` 共用
+同一份 schema 而保留这个参数，传进去不会报错、也不会写任何文件 —— 预演落盘的工具是 `verdict_judge`。
 
 ### 行为约定
 
@@ -343,15 +344,15 @@ gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
   m/z 处的那个峰测量（容差 0.02 Da），且该峰必须达到基峰的 1%。达不到就不给读数、不问同位素问题，
   并在警告中说明原因与实测百分比。**MS2 及更高（产物离子谱）一律不给同位素读数**——那里的每个峰
   都是带自己元素组成的碎片，与前体的同位素包络相比是范畴错误，会对每个候选都产生不匹配；文件没写
-  级数而峰形又像产物离子谱时，只附一条提示（`caveat`）要你显式传 `msLevel=2`，不替你做判断。
+  级数而峰形又像产物离子谱时，只附一条提示（`caveat`）要你显式传 `readMsLevel=2`，不替你做判断。
   EI 数据通常没有母离子峰，此时判定依赖质量误差与谱图本身。
 
 ## 产物
 
-默认落在调用会话工作区的 `output/dsh-gate/` 下，按 run 编号命名。`outputDir` 就是下面这张表的根，
-插件不会再往下加一层自己的名字；要在 profile 里固定它时，写到插件这一层（`<某个目录>/output/dsh-gate`）。
+默认落在调用会话工作区的 `output/dsh-verdict/` 下，按 run 编号命名。`outputDir` 就是下面这张表的根，
+插件不会再往下加一层自己的名字；要在 profile 里固定它时，写到插件这一层（`<某个目录>/output/dsh-verdict`）。
 
-| 产物 | 路径（相对 `output/dsh-gate/`） | 作用 |
+| 产物 | 路径（相对 `output/dsh-verdict/`） | 作用 |
 |---|---|---|
 | state 原文 | `states/<run>-p1.state.json` | 解释与复现判定结果的唯一依据 |
 | 实际发出的 questions | `questions/<run>-p1.questions.json` | 同上 |
@@ -381,8 +382,8 @@ gate_judge    source=<峰表 CSV>  precursorMz=300.1234  precisionPpm=3
 - **RDBE 只在有定义的元素集上计算。** C、H、N、O、S、P、Si 与卤素有值；含金属的式子返回缺席
   并写明原因，**不猜**。P 按三价计（`rdbeConvention` 会写出来）；判定路径的枚举默认把这类
   "RDBE 不可定义"的组成丢掉并计数，工具路径则列出、值缺席。
-- **判定层的同位素证据只有 M+1/M+2。** `gate_formula` 的 `isotopeEnvelope` 会列出负位移（例如 Fe 的
-  M−2），但 state 的 `isotope_theory`、观测端读数、问句，以及 `gate_enumerate` 的候选都仍只有 +1/+2；
+- **判定层的同位素证据只有 M+1/M+2。** `formula_describe` 的 `isotopeEnvelope` 会列出负位移（例如 Fe 的
+  M−2），但 state 的 `isotope_theory`、观测端读数、问句，以及 `formula_enumerate` 的候选都仍只有 +1/+2；
   含金属的候选因此只能靠质量误差与谱图，不能用 M−2 比值。扩到 M−2 需要同时改 state 契约、观测读数、
   问句与枚举候选的形状，是另一次改动。
 - **无二级质谱的 MS1 数据给不出识别。** 高分辨 MS1 谱能枚举出一组候选，判定也可能保留其中几个而

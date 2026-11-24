@@ -412,7 +412,7 @@ class ArchiveAndReport(unittest.TestCase):
         self.assertIn("precision_ppm", markdown)
 
     def test_an_archive_written_before_the_field_still_reports_its_rejections(self) -> None:
-        """`gate_read` must not turn an old archive's rejections into "no rejections"."""
+        """`verdict_report` must not turn an old archive's rejections into "no rejections"."""
 
         found = make_candidates()
         response = make_response(found)

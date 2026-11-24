@@ -608,7 +608,7 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(boundary.main([str(broken)]), 2)
 
     def test_a_tool_payload_on_stdin_is_checked(self) -> None:
-        """A `gate_prepare` preview writes no files, so stdin is how it gets checked."""
+        """A `verdict_preview` preview writes no files, so stdin is how it gets checked."""
 
         request = dense_request(precursor_of_c5h2cl3n())
         payload = {

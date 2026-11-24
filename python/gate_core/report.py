@@ -107,7 +107,7 @@ def render_report(source: object, *, run_id: str, paths: Mapping[str, str]) -> s
     # indistinguishable, in an output, from not having judged at all; the difference between the
     # source's own ordering and the gate's conclusion is the entire value of running the gate, so
     # it is stated first rather than left to be reconstructed by comparing two files.
-    lines.append("## 0. 与候选源的差异 / what the gate changed")
+    lines.append("## 0. 与候选源的差异 / what the judgement changed")
     lines.append("")
     baseline = archive.get("baseline")
     if isinstance(baseline, dict):
@@ -288,12 +288,12 @@ def render_summary(result: judging.GateResult, *, limit: int = 5) -> str:
     judged = result.judged
     if not judged:
         lines.append(
-            f"gate: no candidate was judged ({len(result.verdicts)} candidate(s) marked unjudged)"
+            f"verdict: no candidate was judged ({len(result.verdicts)} candidate(s) marked unjudged)"
         )
     else:
         carried = result.carried_forward
         lines.append(
-            f"gate: {len(judged)} candidate(s) judged, {len(carried)} carried forward"
+            f"verdict: {len(judged)} candidate(s) judged, {len(carried)} carried forward"
             + (
                 f"; top: {carried[0].label} ({carried[0].source})"
                 if carried

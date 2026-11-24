@@ -217,7 +217,7 @@ class Spectrum:
                         "most of this peak list lies below the precursor m/z. That is the shape of a "
                         "product-ion scan, and equally the shape of an MS1 scan whose analyte sits "
                         "above most of the background, so the peak positions do not decide which it "
-                        "is. If the acquisition says this is MS2, pass `msLevel=2`: the precursor "
+                        "is. If the acquisition says this is MS2, pass `readMsLevel=2`: the precursor "
                         "isotope envelope is not measurable there. Do not pass it on the strength of "
                         "this shape alone - on an MS1 scan that removes the isotope evidence instead "
                         "of correcting it. On MS1, note that the envelope is only quantitative while "

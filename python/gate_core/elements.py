@@ -83,7 +83,7 @@ def _toolkit():
         from rdkit import Chem
     except Exception as error:  # noqa: BLE001 - any import failure means the same thing
         raise ChemistryUnavailable(
-            "dsh-gate computes masses and isotope patterns with RDKit, which is not "
+            "dsh-verdict computes masses and isotope patterns with RDKit, which is not "
             "importable in this interpreter. Install it with "
             "`pip install -r requirements.txt` (rdkit is listed there). "
             f"The import failed with: {error}"

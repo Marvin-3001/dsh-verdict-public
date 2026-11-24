@@ -44,7 +44,7 @@ BUDGET_EXCEEDED = "BUDGET_EXCEEDED"
 #: The input file yielded no spectrum.
 NO_SPECTRUM = "NO_SPECTRUM"
 #: The chemistry toolkit (RDKit) is not importable, so no mass, RDBE or isotope pattern can
-#: be computed. A deployment problem, not a bad request: it is reported by ``gate_check``
+#: be computed. A deployment problem, not a bad request: it is reported by ``verdict_doctor``
 #: before any chemistry call, and every chemistry entry point raises this rather than
 #: guessing a number.
 TOOLKIT_UNAVAILABLE = "TOOLKIT_UNAVAILABLE"

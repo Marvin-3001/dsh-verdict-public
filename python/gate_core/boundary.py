@@ -898,7 +898,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "read one JSON object from stdin: either a tool payload (its state and questions are "
-            "used) or a state on its own. This is how a `gate_prepare` preview is checked, since "
+            "used) or a state on its own. This is how a `verdict_preview` preview is checked, since "
             "the preview deliberately writes no files."
         ),
     )

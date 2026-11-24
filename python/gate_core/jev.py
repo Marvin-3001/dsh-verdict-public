@@ -296,8 +296,8 @@ def load_config(
     all, so a key named in the ``.env`` file is not forwarded — that is what lets the file outrank
     the deployment profile without the profile having to be edited.
 
-    A missing key is **not** an error here. ``gate_prepare`` and the whole shaping path work
-    without a key, and ``gate_check`` exists to report the absence; only an actual judgement needs
+    A missing key is **not** an error here. ``verdict_preview`` and the whole shaping path work
+    without a key, and ``verdict_doctor`` exists to report the absence; only an actual judgement needs
     one, and that is where the failure is raised.
     """
 
@@ -451,8 +451,8 @@ def judge(
             NO_API_KEY,
             f"no TypeSafe API key is configured, so nothing can be judged. Set the "
             f"{config.api_key_env} environment variable, or put it in a .env file next to "
-            "the plugin's package.json (see README). `gate_check` reports this state "
-            "without changing anything, and `gate_prepare` needs no key at all.",
+            "the plugin's package.json (see README). `verdict_doctor` reports this state "
+            "without changing anything, and `verdict_preview` needs no key at all.",
         )
 
     payload = {"state": state, "model": config.model, "questions": questions}

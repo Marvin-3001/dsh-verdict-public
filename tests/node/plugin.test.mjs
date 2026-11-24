@@ -1,5 +1,5 @@
 /**
- * Registration, contract and tool tests for the dsh-gate plugin.
+ * Registration, contract and tool tests for the dsh-verdict plugin.
  *
  * These run without the harness, without Python and without a network. `apply` is driven
  * with a stub context whose process seam never spawns anything, and the tools are driven
@@ -163,7 +163,7 @@ function makeConfig(overrides = {}) {
     // Point composition at a file that does not exist, so a test never reads (or is influenced
     // by) the developer's own `.env`: a suite whose result depends on a local file teaches
     // nothing when it fails.
-    envFile: join(tmpdir(), 'dsh-gate-test-no-settings-file', '.env'),
+    envFile: join(tmpdir(), 'dsh-verdict-test-no-settings-file', '.env'),
     ...overrides,
   }
 }
@@ -179,13 +179,74 @@ function writeSettingsFile(directory, text) {
 // Composition
 // --------------------------------------------------------------------------- //
 
-test('apply registers exactly the six gate tools', () => {
+test('apply registers exactly the six verdict tools', () => {
   const { ctx, registered } = makeContext()
   apply(ctx, makeConfig())
   assert.deepEqual(registered.map((tool) => tool.name), EXPECTED_TOOLS)
 })
 
-test('gate_formula forwards the batch and adduct, and never an API key', async () => {
+test('T1: the registered names are the documented ones, with no aliases', () => {
+  // Hard-coded on purpose: the constants above could be renamed together with the tools and
+  // still agree with themselves. This is the list the descriptions and README promise.
+  const names = buildTools(makeFakeBridge(), makeConfig(), undefined).map((tool) => tool.name)
+  assert.deepEqual(names, [
+    'verdict_doctor',
+    'verdict_preview',
+    'verdict_judge',
+    'verdict_report',
+    'formula_describe',
+    'formula_enumerate',
+  ])
+})
+
+test('T2: every tool name quoted in a description is a registered tool', () => {
+  // A rename that misses one description leaves the model told to call a tool that does not
+  // exist. The check is textual on purpose: it is exactly what the model reads.
+  const tools = buildTools(makeFakeBridge(), makeConfig(), undefined)
+  const registered = new Set(tools.map((tool) => tool.name))
+  for (const tool of tools) {
+    const text = [
+      tool.description,
+      JSON.stringify(tool.parameters),
+    ].join('\n')
+    for (const match of text.matchAll(/\b(?:verdict|formula)_[a-z][a-z0-9_]*\b/g)) {
+      assert.ok(
+        registered.has(match[0]),
+        `${tool.name} mentions '${match[0]}', which is not a registered tool`,
+      )
+    }
+  }
+})
+
+test('T3: the model-facing schema stays inside the guidance budget', () => {
+  // The budget is a contract: every request pays for this text. Loosening a limit is a
+  // decision, not a drive-by edit.
+  const tools = buildTools(makeFakeBridge(), makeConfig(), undefined)
+  let total = 0
+  for (const tool of tools) {
+    total += JSON.stringify({
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    }).length
+    const descriptionLimit = tool.name === 'verdict_judge' ? 600 : 450
+    assert.ok(
+      tool.description.length <= descriptionLimit,
+      `${tool.name} description is ${tool.description.length} chars (limit ${descriptionLimit})`,
+    )
+    for (const [key, value] of Object.entries(tool.parameters.properties ?? {})) {
+      const limit = key === 'bounds' ? 200 : 120
+      const length = (value.description ?? '').length
+      assert.ok(
+        length <= limit,
+        `${tool.name}.${key} description is ${length} chars (limit ${limit})`,
+      )
+    }
+  }
+  assert.ok(total <= 12_000, `total model-facing schema is ${total} chars (limit 12000)`)
+})
+
+test('formula_describe forwards the batch and adduct, and never an API key', async () => {
   const bridge = makeFakeBridge()
   const tools = buildTools(bridge, makeConfig(), undefined)
   const formula = tools.find((tool) => tool.name === FORMULA_TOOL_NAME)
@@ -196,7 +257,7 @@ test('gate_formula forwards the batch and adduct, and never an API key', async (
   assert.equal('apiKeyEnv' in call.args, false)
 })
 
-test('gate_formula render shows the warning itself, not only its count', () => {
+test('formula_describe render shows the warning itself, not only its count', () => {
   // A warning counted in the headline but absent from the body is a warning the model
   // cannot act on: the render is the whole message it sees.
   const tools = buildTools(makeFakeBridge(), makeConfig(), undefined)
@@ -227,7 +288,7 @@ test('gate_formula render shows the warning itself, not only its count', () => {
   assert.match(rendered[0].text, /M\+1\/M 0\.1157/)
 })
 
-test('gate_formula render shows a negative isotope peak when the envelope has one', () => {
+test('formula_describe render shows a negative isotope peak when the envelope has one', () => {
   // Iron's diagnostic peak is M-2 (54Fe below 56Fe), so a render that only prints
   // M+1/M+2 hides exactly the evidence a metal-containing formula needs.
   const tools = buildTools(makeFakeBridge(), makeConfig(), undefined)
@@ -255,7 +316,7 @@ test('gate_formula render shows a negative isotope peak when the envelope has on
   assert.match(rendered[0].text, /M-2\/M 0\.063701/)
 })
 
-test('gate_enumerate fills the mass accuracy from the config and forwards the bounds', async () => {
+test('formula_enumerate fills the mass accuracy from the config and forwards the bounds', async () => {
   const bridge = makeFakeBridge()
   const tools = buildTools(bridge, makeConfig(), undefined)
   const enumerate = tools.find((tool) => tool.name === ENUMERATE_TOOL_NAME)
@@ -274,7 +335,7 @@ test('gate_enumerate fills the mass accuracy from the config and forwards the bo
 })
 
 test('the plugin declares the seams it needs and exports its name', () => {
-  assert.equal(pluginName, 'dsh-gate')
+  assert.equal(pluginName, 'dsh-verdict')
   assert.deepEqual(inject, ['tools', 'subprocess'])
 })
 
@@ -295,7 +356,7 @@ test('composition rejects a non-positive mass accuracy with the reason', () => {
 test('composition succeeds without an API key and says so', () => {
   const { ctx, diagnostics } = makeContext()
   apply(ctx, makeConfig())
-  assert.ok(diagnostics.some((message) => message.includes('gate')))
+  assert.ok(diagnostics.some((message) => message.includes('dsh-verdict')))
 })
 
 test('composition warns when no mass accuracy is configured', () => {
@@ -320,9 +381,9 @@ test('the effect hook disposes the worker on teardown', () => {
 // What the tools send
 // --------------------------------------------------------------------------- //
 
-test('gate_judge forwards every input and fills defaults from the config', async () => {
+test('verdict_judge forwards every input and fills defaults from the config', async () => {
   const bridge = makeFakeBridge()
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-test-'))
   try {
     const peakCsv = writePeakCsv(directory)
     const hits = writeHitsCsv(directory)
@@ -355,7 +416,7 @@ test('gate_judge forwards every input and fills defaults from the config', async
 
 test('bounds is declared as an open object and forwarded to the worker', async () => {
   const bridge = makeFakeBridge()
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-test-'))
   try {
     const peakCsv = writePeakCsv(directory)
     const tools = buildTools(bridge, makeConfig(), undefined)
@@ -392,7 +453,7 @@ test('bounds is declared as an open object and forwarded to the worker', async (
 
 test('a per-call model overrides the deployment model', async () => {
   const bridge = makeFakeBridge()
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-test-'))
   try {
     const peakCsv = writePeakCsv(directory)
     const tools = buildTools(bridge, makeConfig(), undefined)
@@ -408,9 +469,9 @@ test('a per-call model overrides the deployment model', async () => {
   }
 })
 
-test('gate_prepare never asks the bridge to judge', async () => {
+test('verdict_preview never asks the bridge to judge', async () => {
   const bridge = makeFakeBridge()
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-test-'))
   try {
     const peakCsv = writePeakCsv(directory)
     const tools = buildTools(bridge, makeConfig(), undefined)
@@ -427,7 +488,7 @@ test('gate_prepare never asks the bridge to judge', async () => {
   }
 })
 
-test('gate_check resolves outputDir before probing it', async () => {
+test('verdict_doctor resolves outputDir before probing it', async () => {
   const bridge = makeFakeBridge()
   const tools = buildTools(bridge, makeConfig(), undefined)
   const check = tools.find((tool) => tool.name === CHECK_TOOL_NAME)
@@ -436,7 +497,7 @@ test('gate_check resolves outputDir before probing it', async () => {
   assert.equal(call.args.outputDir, join('C:/workspace', 'out'))
 })
 
-test('gate_check passes the amount of configuration it has', async () => {
+test('verdict_doctor passes the amount of configuration it has', async () => {
   const bridge = makeFakeBridge()
   const tools = buildTools(bridge, makeConfig(), undefined)
   const check = tools.find((tool) => tool.name === CHECK_TOOL_NAME)
@@ -446,7 +507,7 @@ test('gate_check passes the amount of configuration it has', async () => {
   assert.equal(call.args.apiKeyEnv, 'TYPESAFE_API_KEY')
 })
 
-test('gate_check forwards the probe switch and the model it was asked about', async () => {
+test('verdict_doctor forwards the probe switch and the model it was asked about', async () => {
   // Both are read by the worker and were undeclared here, so a caller had no way to ask for a
   // check that touches no network, or to pre-flight a pinned model id.
   const bridge = makeFakeBridge()
@@ -464,7 +525,7 @@ test('gate_check forwards the probe switch and the model it was asked about', as
   )
 })
 
-test('gate_check does not claim to have stayed offline', async () => {
+test('verdict_doctor does not claim to have stayed offline', async () => {
   // It probes reachability with one unauthenticated request, so a description or a note saying
   // the API was never contacted would contradict the check's own output.
   const bridge = makeFakeBridge()
@@ -479,13 +540,13 @@ test('gate_check does not claim to have stayed offline', async () => {
   assert.match(check.description, /unauthenticated/)
 })
 
-test('gate_read forwards the archive path', async () => {
+test('verdict_report forwards the archive path', async () => {
   const bridge = makeFakeBridge()
   const tools = buildTools(bridge, makeConfig(), undefined)
   const read = tools.find((tool) => tool.name === READ_TOOL_NAME)
-  await read.execute({ resultPath: 'C:/out/gate/results/g1.result.json', runId: 'g1' }, {})
+  await read.execute({ resultPath: 'C:/out/verdict/results/g1.result.json', runId: 'g1' }, {})
   const call = bridge.calls.find((entry) => entry.op === 'readArchive')
-  assert.equal(call.args.resultPath, 'C:/out/gate/results/g1.result.json')
+  assert.equal(call.args.resultPath, 'C:/out/verdict/results/g1.result.json')
   assert.equal(call.args.runId, 'g1')
 })
 
@@ -501,7 +562,7 @@ test('every tool refuses an empty source before anything is spawned', async () =
 
 test('the output directory falls back to the deployment setting, then the workspace', async () => {
   const bridge = makeFakeBridge()
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-test-'))
   try {
     const peakCsv = writePeakCsv(directory)
     const pinned = join(directory, 'pinned')
@@ -518,7 +579,7 @@ test('the output directory falls back to the deployment setting, then the worksp
       agent: { session: { header: { cwd: directory } } },
     })
     call = bridge.calls.find((entry) => entry.op === 'runGate')
-    assert.equal(call.args.outputDir, join(directory, 'output', 'dsh-gate'))
+    assert.equal(call.args.outputDir, join(directory, 'output', 'dsh-verdict'))
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -528,9 +589,9 @@ test('the output directory falls back to the deployment setting, then the worksp
 // What the tools render
 // --------------------------------------------------------------------------- //
 
-test('gate_judge reports an unjudged run as not judged, not as a pass', async () => {
+test('verdict_judge reports an unjudged run as not judged, not as a pass', async () => {
   const bridge = makeFakeBridge()
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-test-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-test-'))
   try {
     const peakCsv = writePeakCsv(directory)
     const tools = buildTools(bridge, makeConfig(), undefined)
@@ -547,7 +608,7 @@ test('gate_judge reports an unjudged run as not judged, not as a pass', async ()
   }
 })
 
-test('gate_judge headlines a carried-forward candidate', async () => {
+test('verdict_judge headlines a carried-forward candidate', async () => {
   const bridge = makeFakeBridge()
   bridge.runGate = async () => ({
     ok: true,
@@ -584,25 +645,25 @@ test('a huge payload is truncated with a pointer to the files', async () => {
   const [block] = prepare.output.render({}, value)
   assert.match(block.text, /truncated/)
   assert.ok(block.text.length < 9000, `rendered ${block.text.length} characters`)
-  // `gate_prepare` writes nothing, so the default "the complete data is in the files named by
+  // `verdict_preview` writes nothing, so the default "the complete data is in the files named by
   // the paths in this payload" would send the reader looking for a path that does not exist.
   assert.doesNotMatch(block.text, /files named by the paths in this payload/)
   assert.match(block.text, /writes no files/)
 })
 
-test('gate_judge renders a bounded, parseable payload rather than a cut-off one', async () => {
+test('verdict_judge renders a bounded, parseable payload rather than a cut-off one', async () => {
   // The render cap cuts the tail, so rendering the whole worker value produced JSON that stopped
   // mid-document with the paths already gone. The tool result now carries a chosen projection.
   const bridge = makeFakeBridge()
   const paths = {
-    state_p1: 'out/gate/states/g1-p1.state.json',
-    result: 'out/gate/results/g1.result.json',
-    report: 'out/gate/reports/g1.report.md',
+    state_p1: 'out/verdict/states/g1-p1.state.json',
+    result: 'out/verdict/results/g1.result.json',
+    report: 'out/verdict/reports/g1.report.md',
   }
   bridge.runGate = async (args) => ({
     ok: true,
     runId: 'g1',
-    summary: 'gate: 40 candidate(s) judged, 39 carried forward',
+    summary: 'verdict: 40 candidate(s) judged, 39 carried forward',
     conclusions: Array.from({ length: 40 }, (_, index) => `cand_${index} verdict=carry_forward`),
     paths,
     warnings: ['40 candidate(s) came from the NIST hit table.'],
@@ -652,13 +713,13 @@ test('gate_judge renders a bounded, parseable payload rather than a cut-off one'
   assert.equal(preview.data_quality, 'informative')
 })
 
-test('gate_judge keeps the archive paths inside the render for a small run', async () => {
+test('verdict_judge keeps the archive paths inside the render for a small run', async () => {
   const bridge = makeFakeBridge()
-  const paths = { result: 'out/gate/results/g1.result.json', report: 'out/gate/reports/g1.report.md' }
+  const paths = { result: 'out/verdict/results/g1.result.json', report: 'out/verdict/reports/g1.report.md' }
   bridge.runGate = async () => ({
     ok: true,
     runId: 'g1',
-    summary: 'gate: 1 candidate(s) judged, 1 carried forward',
+    summary: 'verdict: 1 candidate(s) judged, 1 carried forward',
     paths,
     warnings: [],
     readerContract: '> keep `verdict`, `confidence` and `reject_reason` verbatim',
@@ -672,19 +733,19 @@ test('gate_judge keeps the archive paths inside the render for a small run', asy
   assert.doesNotMatch(block.text, /verdicts_omitted/)
 })
 
-test('gate_prepare says that it archived nothing', async () => {
+test('verdict_preview says that it archived nothing', async () => {
   const bridge = makeFakeBridge()
   const tools = buildTools(bridge, makeConfig(), undefined)
   const prepare = tools.find((tool) => tool.name === PREPARE_TOOL_NAME)
-  // `outputDir` comes from the schema shared with gate_judge but does not apply here: the tool
+  // `outputDir` comes from the schema shared with verdict_judge but does not apply here: the tool
   // accepts it and writes nothing, so the description has to say so.
   assert.match(prepare.description, /writes nothing|does not apply/)
   const value = await prepare.execute({ source: 'x.csv', outputDir: 'out' }, {})
   const [block] = prepare.output.render({}, value)
-  assert.match(block.text, /gate_prepare:/)
+  assert.match(block.text, /verdict_preview:/)
 })
 
-test('gate_read renders the report itself, not the envelope around it', async () => {
+test('verdict_report renders the report itself, not the envelope around it', async () => {
   const bridge = makeFakeBridge()
   bridge.readArchive = async (args) => {
     bridge.calls.push({ op: 'readArchive', args })
@@ -692,7 +753,7 @@ test('gate_read renders the report itself, not the envelope around it', async ()
       ok: true,
       runId: 'g20260925-145447',
       report: '# Verdict table\n\n| candidate | verdict |\n| --- | --- |\n| cand_001 | carry_forward |\n',
-      paths: { report: 'out/gate/reports/g20260925-145447.report.md' },
+      paths: { report: 'out/verdict/reports/g20260925-145447.report.md' },
       note: 'Rendered from the archive; the API was not contacted and nothing was re-decided.',
     }
   }
@@ -704,7 +765,7 @@ test('gate_read renders the report itself, not the envelope around it', async ()
   assert.ok(Array.isArray(rendered), `render must return content blocks, got ${typeof rendered}`)
   const [block] = rendered
   assert.equal(block.type, 'text')
-  assert.match(block.text, /gate_read: report for 'g20260925-145447'/)
+  assert.match(block.text, /verdict_report: report for 'g20260925-145447'/)
   assert.match(block.text, /carry_forward/)
   // The markdown must arrive as markdown, not as escaped JSON inside a larger envelope.
   assert.doesNotMatch(block.text, /\\n/)
@@ -715,7 +776,7 @@ test('every tool renders content blocks, whatever the worker returns', async () 
   // `tool-result.content`, and every reader of that log expects an array of content
   // blocks. A `render` that returns a bare string therefore does not merely look wrong:
   // it writes an unreadable event, and the session it belongs to can no longer be
-  // resumed or referenced. `gate_read` shipped that way once, so the contract is
+  // resumed or referenced. `verdict_report` shipped that way once, so the contract is
   // asserted here for every tool rather than for the one that broke.
   const values = {
     [CHECK_TOOL_NAME]: { ok: true, checks: [{ status: 'pass', name: 'api key' }] },
@@ -790,7 +851,7 @@ test('a tool call is what starts the worker', async () => {
 // --------------------------------------------------------------------------- //
 
 test('a value named in the settings file is not forwarded, so the file outranks the profile', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-settings-'))
   const envFile = writeSettingsFile(
     directory,
     'SYSTEMONE_BASE_URL=http://127.0.0.1:8181\n'
@@ -808,7 +869,7 @@ test('a value named in the settings file is not forwarded, so the file outranks 
 })
 
 test('a profile value still applies when the settings file is silent about that key', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-settings-'))
   const envFile = writeSettingsFile(directory, 'SYSTEMONE_MODEL=english\n')
   const resolved = resolveConfig({ ...makeConfig(), envFile })
   assert.equal(resolved.model, undefined, 'the file names the model')
@@ -819,7 +880,7 @@ test('a profile value still applies when the settings file is silent about that 
 })
 
 test('the legacy TYPESAFE_ spelling in the settings file is still honoured', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-settings-'))
   const envFile = writeSettingsFile(directory, 'TYPESAFE_MODEL=english\n')
   const resolved = resolveConfig({ ...makeConfig(), envFile })
   assert.equal(resolved.model, undefined)
@@ -828,7 +889,7 @@ test('the legacy TYPESAFE_ spelling in the settings file is still honoured', () 
 })
 
 test('a per-call deadline from the settings file raises the run deadline to cover it', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-settings-'))
   const envFile = writeSettingsFile(directory, 'SYSTEMONE_TIMEOUT_MS=300000\n')
   const resolved = resolveConfig({ ...makeConfig(), envFile })
   assert.equal(resolved.pythonTimeoutMs, undefined, 'the worker resolves the per-call deadline')
@@ -838,7 +899,7 @@ test('a per-call deadline from the settings file raises the run deadline to cove
 })
 
 test('an explicit run deadline in the settings file is used as written', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-settings-'))
   const envFile = writeSettingsFile(
     directory,
     'SYSTEMONE_TIMEOUT_MS=300000\nSYSTEMONE_RUN_TIMEOUT_MS=1800000\n',
@@ -850,7 +911,7 @@ test('an explicit run deadline in the settings file is used as written', () => {
 })
 
 test('a settings file naming no deadline keeps the profile deadline for both sides', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-settings-'))
   const envFile = writeSettingsFile(directory, 'SYSTEMONE_MODEL=english\n')
   const resolved = resolveConfig({ ...makeConfig(), envFile })
   assert.equal(resolved.requestTimeoutMs, 1000)
@@ -859,9 +920,9 @@ test('a settings file naming no deadline keeps the profile deadline for both sid
 })
 
 test('the settings file is validated by whichever side consumes the value', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-settings-'))
   // The worker consumes the peak count, so a typo there is its refusal to make — thrown by the
-  // call that needs it, not at composition. That keeps `gate_check` (which never reads this
+  // call that needs it, not at composition. That keeps `verdict_doctor` (which never reads this
   // key) available to report everything else while the typo is being corrected.
   const envFile = writeSettingsFile(directory, 'SYSTEMONE_MAX_PEAKS=lots\n')
   assert.equal(resolveConfig({ ...makeConfig(), envFile }).maxPeaks, undefined)
@@ -877,7 +938,7 @@ test('the settings file is validated by whichever side consumes the value', () =
 
 test('the worker payload omits every key the settings file owns', async () => {
   const bridge = makeFakeBridge()
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-settings-'))
   try {
     const peakCsv = writePeakCsv(directory)
     const envFile = writeSettingsFile(
@@ -904,7 +965,7 @@ test('the worker payload omits every key the settings file owns', async () => {
 
 test('an explicit tool argument still overrides the settings file', async () => {
   const bridge = makeFakeBridge()
-  const directory = mkdtempSync(join(tmpdir(), 'dsh-gate-settings-'))
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-verdict-settings-'))
   try {
     const peakCsv = writePeakCsv(directory)
     const envFile = writeSettingsFile(directory, 'SYSTEMONE_MODEL=english\n')

@@ -38,9 +38,9 @@ from gate_core.errors import (
 #: the conversation.
 #:
 #: There is deliberately **no** plugin-named level here. The tool layer already resolves the
-#: call's output directory to ``<session workspace>/output/dsh-gate`` and passes it as
+#: call's output directory to ``<session workspace>/output/dsh-verdict`` and passes it as
 #: ``outputDir``, so this module treats that value as the artifact root itself. Adding a
-#: ``gate`` level would produce ``output/dsh-gate/gate/...`` and put the plugin's name in two
+#: ``verdict`` level would produce ``output/dsh-verdict/verdict/...`` and put the plugin's name in two
 #: places, which is exactly the confusion the unified layout exists to remove.
 STATE_DIR = "states"
 QUESTIONS_DIR = "questions"
@@ -138,7 +138,7 @@ def _require_chemistry() -> None:
     """Refuse before any chemistry work when the toolkit is not importable.
 
     RDKit is a declared dependency; a deployment that lacks it should be told so by
-    ``gate_check`` and by every chemistry entry point, not by a traceback from deep inside
+    ``verdict_doctor`` and by every chemistry entry point, not by a traceback from deep inside
     a formula parse.
     """
 
@@ -219,7 +219,7 @@ def _spectrum_args(args: dict[str, Any]) -> dict[str, Any]:
 
     selected: dict[str, Any] = {
         "retention_time_min": args.get("retentionTimeMin"),
-        "ms_level": args.get("msLevel"),
+        "ms_level": args.get("readMsLevel"),
     }
     if args.get("mode") is not None:
         selected["mode"] = args["mode"]
@@ -234,7 +234,7 @@ def _load_spectrum(args: dict[str, Any]) -> spectrum.Spectrum:
     """Read the spectrum and record its MS level, which decides what evidence is measurable.
 
     The level has to come from somewhere. An mzML file states it per scan; a peak CSV cannot carry
-    it, which is why `msLevel` is an explicit argument. Without this the level stayed unset for
+    it, which is why `readMsLevel` is an explicit argument. Without this the level stayed unset for
     every peak-CSV input, and an MS2 product-ion spectrum was then treated as MS1 - which is how a
     theoretical precursor isotope pattern came to be compared against a product-ion peak list.
     """
@@ -245,11 +245,11 @@ def _load_spectrum(args: dict[str, Any]) -> spectrum.Spectrum:
     path = pathlib.Path(source.strip())
     loaded = spectrum.read_spectrum(path, **_spectrum_args(args))
 
-    declared = args.get("msLevel")
+    declared = args.get("readMsLevel")
     if isinstance(declared, int) and declared >= 1 and loaded.ms_level is None:
         loaded.ms_level = declared
         loaded.warnings.append(
-            f"the MS level was taken from the call (msLevel={declared}); a peak CSV cannot carry "
+            f"the MS level was taken from the call (readMsLevel={declared}); a peak CSV cannot carry "
             "it, and it decides whether the precursor isotope envelope is measurable at all"
         )
     return loaded
@@ -1296,7 +1296,7 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
             "went through, and it always uses the standard library: a deployment that sends with "
             "the client SDK is probing a different transport than the one a judgement uses. A "
             "reachable host does not prove the credentials work, and a 451 shows that a reachable "
-            "host does not prove a judgement can run: the first gate_judge call is what establishes "
+            "host does not prove a judgement can run: the first verdict_judge call is what establishes "
             "both."
         ),
     }
@@ -1346,7 +1346,7 @@ def op_shape(args: dict[str, Any]) -> dict[str, Any]:
         "questionCandidates": request.question_candidates,
         "warnings": warnings + list(request.warnings),
         "note": (
-            "This is the exact request body that gate_judge would send, minus the API call. "
+            "This is the exact request body that verdict_judge would send, minus the API call. "
             "Reviewing it costs nothing and needs no key."
         ),
         "state": request.state,
@@ -1520,7 +1520,7 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
     if root is not None:
         paths = _paths(root, run_id)
         # Through the archive writer, not through `as_dict()` directly: one serialiser means the
-        # file the report is rendered from and the file `gate_read` later re-reads are the same
+        # file the report is rendered from and the file `verdict_report` later re-reads are the same
         # shape, including `reject_reason_distribution`.
         judging.write_archive(result, paths["result"])
         wrote_raw = bool(responses)
@@ -1620,7 +1620,7 @@ def sibling_artifacts(result_path: pathlib.Path, run_id: str) -> dict[str, str]:
     and the list degrades to the one file that was named.
 
     The artifact root sits one level above ``results/`` because ``outputDir`` already names this
-    plugin's own directory (``<workspace>/output/dsh-gate``) — see the note above :func:`_paths`.
+    plugin's own directory (``<workspace>/output/dsh-verdict``) — see the note above :func:`_paths`.
     """
 
     root = result_path.parents[1]

@@ -1,8 +1,8 @@
 {
-  "name": "dsh-gate",
-  "version": "0.1.0",
+  "name": "dsh-verdict",
+  "version": "0.2.0",
   "private": true,
-  "description": "TypeSafe (Jev) closed-set judgement gate for mass spectra: an auditable candidate set in, a reproducible verdict archive out",
+  "description": "TypeSafe (Jev) closed-set verdicts for mass spectra: an auditable candidate set in, a reproducible verdict archive out, with the chemistry kernel that feeds the judgement",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",

@@ -87,7 +87,7 @@ def classify(status: int, body: object = "", retry_after: float | None = None) -
         return StatusReading(
             NO_API_KEY,
             f"the API rejected the credentials (HTTP {status}){suffix}. This one is about the "
-            "key: check the API key variable that gate_check reports.",
+            "key: check the API key variable that verdict_doctor reports.",
             False,
         )
     if status == 429:

@@ -34,7 +34,7 @@ Configure with environment variables:
 
 Which backend answers also comes from the environment or from the ``.env`` beside
 ``package.json`` (``SYSTEMONE_BASE_URL`` / ``SYSTEMONE_MODEL``, legacy ``TYPESAFE_*``), so this
-harness runs against whichever backend that file names. Run ``gate_check`` first when a run
+harness runs against whichever backend that file names. Run ``verdict_doctor`` first when a run
 behaves oddly: it reports which layer supplied each value.
 """
 

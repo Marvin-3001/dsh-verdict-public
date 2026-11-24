@@ -77,7 +77,7 @@ class UnsetLevelAmbiguity(unittest.TestCase):
         self.assertEqual(evidence["isotope"]["status"], "available")
         caveat = evidence["isotope"].get("caveat")
         self.assertIsInstance(caveat, str)
-        self.assertIn("msLevel=2", str(caveat))
+        self.assertIn("readMsLevel=2", str(caveat))
 
     def test_an_ms1_shaped_peak_list_raises_no_caveat(self) -> None:
         evidence = ms1().evidence_availability(precision_ppm=3.0, precursor_mz=200.100)

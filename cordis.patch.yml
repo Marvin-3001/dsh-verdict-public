@@ -1,4 +1,4 @@
-# dsh-gate bundle layer: inserts the plugin row into a profile.
+# dsh-verdict bundle layer: inserts the plugin row into a profile.
 #
 # Only deployment-independent defaults live here, so this file stays portable and
 # the plugin repo contains no machine-specific absolute paths and no API key.
@@ -6,7 +6,7 @@
 # belong in the consuming profile's own cordis.patch.yml, which overrides this row:
 #
 #   # ~/.dsh/profiles/<profile>/cordis.patch.yml
-#   - id: gate
+#   - id: verdict
 #     config:
 #       pythonPath: <plugin>/.venv/Scripts/python.exe
 #       precisionPpm: 3
@@ -20,8 +20,8 @@
 #
 # Every key below is read by lib/index.js `resolveConfig`; nothing here is decorative.
 - insert:
-    - id: gate
-      name: dsh-gate
+    - id: verdict
+      name: dsh-verdict
       config:
         # Name of the environment variable holding the API key. The key itself is never read
         # from this file. `SYSTEMONE_API_KEY` is the canonical name; the legacy
@@ -54,8 +54,8 @@
         # meaningless. Set it in the consuming profile for accurate-mass data.
         #
         # `outputDir` is likewise NOT pinned: the tool layer defaults it to
-        # <session workspace>/output/dsh-gate. If you do pin it, pin it at THAT level
-        # (`<somewhere>/output/dsh-gate`), never at a shared `output/` root: the value
+        # <session workspace>/output/dsh-verdict. If you do pin it, pin it at THAT level
+        # (`<somewhere>/output/dsh-verdict`), never at a shared `output/` root: the value
         # you give IS this plugin's artifact root, and a root one level up would drop the
         # plugin name and mix these files with other tools'.
         autoTuneEnv: false

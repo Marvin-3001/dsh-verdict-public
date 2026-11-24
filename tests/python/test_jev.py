@@ -125,7 +125,7 @@ class MissingKey(unittest.TestCase):
         with self.assertRaises(GateError) as caught:
             jev.judge({}, QUESTIONS, config)
         self.assertEqual(caught.exception.code, "NO_API_KEY")
-        self.assertIn("gate_prepare", caught.exception.message)
+        self.assertIn("verdict_preview", caught.exception.message)
 
 
 class ResponseValidation(unittest.TestCase):
