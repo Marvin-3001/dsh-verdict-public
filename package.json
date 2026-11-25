@@ -17,6 +17,7 @@
   ],
   "files": [
     "lib",
+    "skills",
     "python",
     "cordis.patch.yml",
     "README.md",
@@ -32,7 +33,7 @@
   },
   "scripts": {
     "test:python": ".venv\\Scripts\\python.exe -m unittest discover -s tests/python -t . -p \"test_*.py\"",
-    "test:node": "node tests/node/plugin.test.mjs",
+    "test:node": "node tests/node/plugin.test.mjs && node tests/node/skill.test.mjs",
     "test": "npm run test:python && npm run test:node",
     "check:boundary": "cd python && ..\\.venv\\Scripts\\python.exe -m gate_core.boundary"
   },

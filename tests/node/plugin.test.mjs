@@ -134,6 +134,10 @@ function makeContext(overrides = {}) {
       const disposer = fn()
       if (typeof disposer === 'function') disposers.push(disposer)
     },
+    inject: (_deps, callback) => callback({
+      effect: (factory) => factory(),
+      skills: { register: () => () => {} },
+    }),
     ...overrides,
   }
   return {
