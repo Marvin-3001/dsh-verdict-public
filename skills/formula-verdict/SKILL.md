@@ -22,11 +22,14 @@ description: Describe formulas, enumerate elemental compositions and judge candi
 
 本 skill 只约束本插件的工具；用户或项目另有约定时，以它们的为准。
 
-**T1 能做**：`formula_describe` 描述公式 → `formula_enumerate` 枚举候选（**先给 `bounds`**，默认元素集在高质量处会撞访问预算）→ `verdict_preview` 免费预览 → `verdict_judge` 付费判定（**先问用户**）。
+**T1 能做**：`formula_describe` 描述公式 → `formula_enumerate` 枚举候选（**先给 `bounds`**，见下）→ `verdict_preview` 免费预览 → `verdict_judge` 付费判定（**先问用户**）。
+**枚举前**：每次都传 `bounds`；小分子 ESI 先收紧到 C/H/N/O/P/S 并加 `requireIntegerRdbe`。默认元素集含 F/Cl/Na/Si，m/z 300 以上就可能撞 5,000,000，即使不撞也会给假候选。
+**先定加合物**：默认 `[M+H]+` 只对质子化峰成立；同谱差 21.98 的峰对按 `[M+Na]+`；`[M]+`、`[M-H]-` 按需。工具只支持这四种；K/NH4/二聚不在工具里，遇到时先换算中性质量并在报告里写清。
 输入：mzML 或两列 `mz,intensity` CSV；候选表 CSV 需要 `name`、`formula` 两列。多列峰表不是两列峰表，先投影出 `mz,intensity` 再传。
 
 **T2 环境**：解释器 = 本插件自带 venv（`<插件目录>/.venv/Scripts/python.exe`）。
-找插件目录：`cordis_inspect_query(host, Config, listConfigs, {"name": "dsh-verdict"})` → 取目录里那条 `id` → 再查 `{entry: id}` → `packageDir`。
+找插件目录：`cordis_inspect_query(host, Config, listConfigs, {"name": "dsh-verdict"})` → 取 `entries[].id` → **仍用 `listConfigs`**，传 `{"entry": "<id>"}` → `packageDir`。
+第一次只返回 `id/status`，不带 `packageDir`；`status: absent` 也要查第二次；**Config provider 没有 `getConfig`**。拿不到就停下来问用户，别用 checkout 路径代替。
 可用库：numpy、pymzml、rdkit。
 
 **产物**：`enumerations/*.csv`、`results/<run>.result.json`、报告。
