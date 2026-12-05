@@ -2,7 +2,7 @@
 .venv/
 
 # Plugin output. It lands here only when a deployment pins `outputDir` into the checkout; by
-# default it goes to the calling session's workspace instead (<workspace>/output/dsh-gate).
+# default it goes to the calling session's workspace instead (<workspace>/output/dsh-verdict).
 output/
 
 # Local scratch used while developing against real data.

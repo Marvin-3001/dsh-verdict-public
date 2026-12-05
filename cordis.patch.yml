@@ -12,8 +12,9 @@
 #       precisionPpm: 3
 #
 # The API key NEVER goes here. This plugin reads it from an environment variable
-# (default TYPESAFE_API_KEY), which you can set in the shell, in the profile, or in
-# a .env file next to this plugin's package.json. See README.md "配置 API key".
+# (default SYSTEMONE_API_KEY; TYPESAFE_API_KEY is a legacy alias), which you can set
+# in the shell, in the profile, or in a .env file next to this plugin's package.json.
+# See README.md "配置 API key".
 #
 # A patch replaces this whole `config` block, so a deployment that overrides the
 # row must restate every key it still wants.
