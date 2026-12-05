@@ -75,6 +75,7 @@ ENV_SETTINGS: dict[str, tuple[str, ...]] = {
     "base_url": (f"{ENV_PREFIX}BASE_URL", f"{LEGACY_ENV_PREFIX}BASE_URL"),
     "model": (f"{ENV_PREFIX}MODEL", f"{LEGACY_ENV_PREFIX}MODEL"),
     "timeout_ms": (f"{ENV_PREFIX}TIMEOUT_MS",),
+    "delivery": (f"{ENV_PREFIX}DELIVERY",),
     "max_peaks": (f"{ENV_PREFIX}MAX_PEAKS",),
     "max_candidates_total": (f"{ENV_PREFIX}MAX_CANDIDATES_TOTAL",),
     "max_candidates_per_request": (f"{ENV_PREFIX}MAX_CANDIDATES_PER_REQUEST",),
@@ -96,6 +97,20 @@ DEFAULT_BACKOFF_S = 1.0
 #: Ceiling on an honoured Retry-After header, in seconds. A server asking for longer
 #: than this is better reported than waited on.
 MAX_RETRY_AFTER_S = 60.0
+
+#: How a request may be delivered. ``auto`` prefers the official SDK and falls back to the
+#: standard-library HTTP path; ``sdk`` and ``http`` refuse a deployment where that path is not
+#: available instead of silently using the other one. The switch exists because a self-hosted
+#: backend may answer through one path but not the other: the SDK's response models drop any
+#: field they do not know (the ``extra="ignore"`` config of its ``Usage`` model), so a backend
+#: that reports its own truncation additionally loses that report on the SDK path.
+DELIVERIES = ("auto", "sdk", "http")
+DEFAULT_DELIVERY = "auto"
+
+#: ``usage`` keys a backend may add to declare that *its own* input was truncated. They are
+#: carried through verbatim: the plugin cannot see inside the backend, so what it says about
+#: what it did not receive is the only evidence there is.
+PROVIDER_TRUNCATION_KEYS = ("truncated", "state_tokens", "state_tokens_dropped", "truncated_questions")
 
 #: A client or server error status as it appears in an exception's text. The classifier used to
 #: look for the single character ``"5"``, which matched the status of a 451 and a 400 whose
@@ -124,6 +139,9 @@ class JevConfig:
     timeout_s: float = DEFAULT_TIMEOUT_S
     attempts: int = DEFAULT_ATTEMPTS
     backoff_s: float = DEFAULT_BACKOFF_S
+    #: ``auto`` / ``sdk`` / ``http``. Recorded so a run says which path it took *before* it
+    #: answers; the per-response ``delivery`` says which one actually answered.
+    delivery: str = DEFAULT_DELIVERY
     #: Where each value was found, for diagnostics. Never a key. "default" means nothing named
     #: it. These exist so a reader can tell *which layer won* after a backend switch, instead of
     #: inferring it from a 401.
@@ -131,6 +149,7 @@ class JevConfig:
     model_source: str = "default"
     base_url_source: str = "default"
     timeout_source: str = "default"
+    delivery_source: str = "default"
 
     @property
     def endpoint(self) -> str:
@@ -281,12 +300,30 @@ def _positive_seconds(value: object, source: str, *, milliseconds: bool = False)
     return number / 1000.0 if milliseconds else number
 
 
+def measure_delivery(value: object, source: str) -> str:
+    """Validate a delivery setting, refusing anything outside the closed set.
+
+    A typo here would otherwise be honoured as "not sdk", which means the HTTP path: the
+    deployment would think it forced one transport and get the other, with no diagnostic.
+    """
+
+    text = str(value).strip().lower()
+    if text not in DELIVERIES:
+        raise GateError(
+            BAD_CONFIG,
+            f"{source} holds {value!r}; delivery must be one of "
+            f"{', '.join(DELIVERIES)}",
+        )
+    return text
+
+
 def load_config(
     *,
     api_key_env: str = DEFAULT_API_KEY_ENV,
     model: str | None = None,
     base_url: str | None = None,
     timeout_s: float | None = None,
+    delivery: str | None = None,
     env_file: pathlib.Path | None = None,
 ) -> JevConfig:
     """Resolve where to send a request, with which credentials, and how long to wait.
@@ -308,11 +345,21 @@ def load_config(
     file_model, model_source = resolve_setting("model", values=values, path=path)
     file_base, base_source = resolve_setting("base_url", values=values, path=path)
     file_timeout, timeout_source = resolve_setting("timeout_ms", values=values, path=path)
+    file_delivery, delivery_source = resolve_setting("delivery", values=values, path=path)
 
     given_model = (model or "").strip()
     given_base = (base_url or "").strip()
+    given_delivery = (delivery or "").strip()
     resolved_model = given_model or file_model or DEFAULT_MODEL
     resolved_base = normalize_base_url(given_base or file_base or DEFAULT_BASE_URL)
+
+    if given_delivery:
+        resolved_delivery = measure_delivery(given_delivery, "the delivery parameter")
+        delivery_source = "parameter"
+    elif file_delivery is not None:
+        resolved_delivery = measure_delivery(file_delivery, delivery_source or "the .env file")
+    else:
+        resolved_delivery, delivery_source = DEFAULT_DELIVERY, "default"
 
     if timeout_s is not None:
         resolved_timeout: float = _positive_seconds(timeout_s, "the timeout_s parameter")
@@ -329,10 +376,12 @@ def load_config(
         base_url=resolved_base,
         timeout_s=resolved_timeout,
         attempts=DEFAULT_ATTEMPTS,
+        delivery=resolved_delivery,
         key_source=key_source or "unset",
         model_source="parameter" if given_model else (model_source or "default"),
         base_url_source="parameter" if given_base else (base_source or "default"),
         timeout_source=timeout_source or "default",
+        delivery_source=delivery_source or "default",
     )
 
 
@@ -361,15 +410,60 @@ def _sdk_version() -> str | None:
         return None
 
 
+def wants_sdk(config: JevConfig) -> bool:
+    """Whether this request goes through the client SDK.
+
+    ``sdk`` refuses rather than falling back: a deployment that asked for one path and silently
+    got the other would be diagnosing the wrong layer — the SDK's response models drop fields the
+    plugin relies on (see :data:`DELIVERIES`), so which one answered changes what the archive can
+    record about the backend's own report.
+    """
+
+    if config.delivery == "sdk":
+        if not sdk_available():
+            raise GateError(
+                BAD_CONFIG,
+                "delivery is 'sdk' but the client SDK is not importable by this interpreter. "
+                "Install it there, or set delivery to 'http' (or 'auto') to use the "
+                "standard-library transport instead.",
+            )
+        return True
+    if config.delivery == "http":
+        return False
+    return sdk_available()
+
+
+def transport_label(config: JevConfig) -> str:
+    """The snapshot's name for the transport this configuration will try."""
+
+    return "typesafe_sdk" if wants_sdk(config) else "urllib"
+
+
 def describe_environment(config: JevConfig) -> dict[str, object]:
     """Report what this deployment can do. Never repairs anything, never echoes the key."""
+
+    available = sdk_available()
+    if config.delivery == "http":
+        chosen = "http (forced by the delivery setting)"
+    elif config.delivery == "sdk":
+        chosen = (
+            "typesafe_sdk"
+            if available
+            else "typesafe_sdk (requested, but the SDK is not importable — a call will refuse)"
+        )
+    else:
+        chosen = (
+            "typesafe_sdk"
+            if available
+            else "http (urllib): the official SDK is not importable by this interpreter"
+        )
 
     return {
         "api_key_present": config.api_key is not None,
         "api_key_source": config.key_source,
         "api_key_env": config.api_key_env,
         "api_key_length": len(config.api_key) if config.api_key else 0,
-        "sdk_available": sdk_available(),
+        "sdk_available": available,
         "sdk_version": _sdk_version(),
         "model": config.model,
         "model_source": config.model_source,
@@ -377,11 +471,44 @@ def describe_environment(config: JevConfig) -> dict[str, object]:
         "base_url_source": config.base_url_source,
         "timeout_s": config.timeout_s,
         "timeout_source": config.timeout_source,
-        "delivery": (
-            "typesafe_sdk"
-            if sdk_available()
-            else "http (urllib): the official SDK is not importable by this interpreter"
-        ),
+        "delivery": chosen,
+        "delivery_setting": config.delivery,
+        "delivery_source": config.delivery_source,
+        "code": source_freshness(),
+    }
+
+
+#: Newest modification time among the package's own modules, taken when this module was imported.
+#: A resident worker keeps the modules it imported: editing a file does **not** reload it, and the
+#: symptom is indistinguishable from "the change had no effect" — a whole test round was spent on
+#: exactly that. Comparing the stamp against the files on disk is what makes it detectable.
+_PACKAGE_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _package_stamp() -> int | None:
+    try:
+        return max(
+            path.stat().st_mtime_ns
+            for path in _PACKAGE_ROOT.rglob("*.py")
+            if "__pycache__" not in path.parts
+        )
+    except (OSError, ValueError):
+        return None
+
+
+_IMPORTED_STAMP = _package_stamp()
+
+
+def source_freshness() -> dict[str, object]:
+    """Whether the modules this process imported still match the files on disk."""
+
+    current = _package_stamp()
+    changed = (
+        _IMPORTED_STAMP is not None and current is not None and current != _IMPORTED_STAMP
+    )
+    return {
+        "package_dir": str(_PACKAGE_ROOT),
+        "changed_since_import": changed,
     }
 
 
@@ -423,6 +550,12 @@ class JevResponse:
     delivery: str = ""
     attempts: int = 1
     raw: dict[str, object] = field(default_factory=dict)
+    #: What the backend declared about *its own* input, verbatim (`truncated`,
+    #: `state_tokens_dropped`, `truncated_questions`, ...). Empty when it declared nothing —
+    #: which is not the same statement as "it read everything", so a reader must not read the
+    #: two as one. The SDK's response models drop these keys, which is why the SDK path reads
+    #: them off the raw HTTP body instead.
+    provider_truncation: dict[str, object] = field(default_factory=dict)
 
 
 def judge(
@@ -457,10 +590,11 @@ def judge(
 
     payload = {"state": state, "model": config.model, "questions": questions}
     last_error: Exception | None = None
+    via_sdk = wants_sdk(config)
 
     for attempt in range(1, config.attempts + 1):
         try:
-            if sdk_available():
+            if via_sdk:
                 raw = _call_via_sdk(payload, config)
                 delivery = "typesafe_sdk"
             else:
@@ -509,7 +643,13 @@ def _call_via_sdk(payload: dict[str, object], config: JevConfig) -> dict[str, ob
 
     typed = _to_sdk_questions(payload.get("questions"))
     try:
-        with TypeSafeClient(api_key=config.api_key, base_url=config.base_url) as client:  # type: ignore[call-arg]
+        # The timeout is forwarded explicitly. Left to itself the SDK uses its own default (10
+        # s), which is shorter than a self-hosted backend needs for a many-question request —
+        # and that turned a configured 300 s deadline into a burst of TIMEOUTs that made a
+        # whole run void.
+        with TypeSafeClient(
+            api_key=config.api_key, base_url=config.base_url, timeout=config.timeout_s
+        ) as client:  # type: ignore[call-arg]
             response = client.system_one(
                 state=payload["state"],
                 model=config.model,
@@ -518,7 +658,34 @@ def _call_via_sdk(payload: dict[str, object], config: JevConfig) -> dict[str, ob
     except Exception as error:  # noqa: BLE001 - the SDK's exception types are its own
         raise _classify_transport_error(error) from error
 
-    return _to_mapping(response)
+    mapping = _to_mapping(response)
+    provider_usage = _provider_usage(response)
+    if provider_usage:
+        # The SDK's models keep `input_tokens`/`output_tokens` and drop everything else, so a
+        # backend that reports its own truncation inside `usage` would lose that report here.
+        mapping["usage"] = provider_usage
+    return mapping
+
+
+def _provider_usage(response: object) -> dict[str, object]:
+    """The backend's own ``usage`` object from the raw HTTP body, when the SDK kept one.
+
+    Read from the body rather than from the typed object on purpose: this is the one place the
+    plugin deliberately steps around the SDK, and only to find fields it does not model.
+    """
+
+    body: object
+    raw = getattr(response, "raw_http_response", None)
+    if raw is None:
+        return {}
+    try:
+        content = getattr(raw, "content", None)
+        body = json.loads(content) if content is not None else None
+    except Exception:  # noqa: BLE001 - an unreadable body is simply no extra report
+        return {}
+    if isinstance(body, dict) and isinstance(body.get("usage"), dict):
+        return dict(body["usage"])
+    return {}
 
 
 def _to_sdk_questions(questions: object) -> dict[str, object]:
@@ -767,6 +934,39 @@ def _retry_after_from_sdk(error: Exception) -> float | None:
     return max(float(milliseconds), 0.0) / 1000.0
 
 
+def _provider_truncation(usage: object) -> dict[str, object]:
+    """The subset of a backend's ``usage`` that reports truncation of its own input."""
+
+    if not isinstance(usage, dict):
+        return {}
+    return {key: usage[key] for key in PROVIDER_TRUNCATION_KEYS if key in usage}
+
+
+def declares_truncation(response: JevResponse) -> bool:
+    """Whether the backend said, in its own words, that it did not read everything it was sent."""
+
+    flag = response.provider_truncation.get("truncated")
+    return flag is True
+
+
+def describe_truncation(response: JevResponse) -> str:
+    """One sentence naming what the backend said it dropped, for the warning that carries it."""
+
+    report = response.provider_truncation
+    parts: list[str] = []
+    dropped = report.get("state_tokens_dropped")
+    held = report.get("state_tokens")
+    if isinstance(dropped, (int, float)) and not isinstance(dropped, bool):
+        if isinstance(held, (int, float)) and not isinstance(held, bool):
+            parts.append(f"state_tokens {int(held)} with {int(dropped)} dropped")
+        else:
+            parts.append(f"{int(dropped)} state tokens dropped")
+    questions = report.get("truncated_questions")
+    if isinstance(questions, (list, tuple)):
+        parts.append(f"{len(questions)} question(s) listed as truncated")
+    return "; ".join(parts)
+
+
 def _parse_response(
     raw: dict[str, object], questions: dict[str, dict[str, object]]
 ) -> JevResponse:
@@ -802,11 +1002,13 @@ def _parse_response(
         answers[question_id] = _parse_answer(question_id, question, entry)
 
     extra = sorted(set(answers_raw) - set(questions))
+    usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
     response = JevResponse(
         model=raw.get("model") if isinstance(raw.get("model"), str) else None,
         answers=answers,
-        usage=raw.get("usage") if isinstance(raw.get("usage"), dict) else {},
+        usage=usage,
         raw=raw,
+        provider_truncation=_provider_truncation(usage),
     )
     if extra:
         # Not a failure: the API echoing more than was asked is harmless, but it is

@@ -129,7 +129,9 @@ def render_report(source: object, *, run_id: str, paths: Mapping[str, str]) -> s
     lines.append(f"| delivery（SDK 或 HTTP） | {_cell(archive.get('delivery'))} |")
     # Keys already printed above are skipped: the snapshot carries `delivery` as well, and a table
     # that states the same fact twice under two headings reads as two different facts.
-    already_shown = {"delivery"}
+    # `provider_truncation` is rendered in section 2, where a reader meeting "the backend dropped
+    # part of the prompt" must find it next to the verdicts it undermines.
+    already_shown = {"delivery", "provider_truncation"}
     for key in sorted(snapshot):
         if key in already_shown:
             continue
@@ -144,8 +146,10 @@ def render_report(source: object, *, run_id: str, paths: Mapping[str, str]) -> s
     # ------------------------------------------------------------ data quality
     lines.append("## 2. 数据质量 / data quality")
     lines.append("")
+    undetermined_quality = bool(archive.get("data_quality_undetermined"))
+    quality_suffix = "（undetermined：无选项过半）" if undetermined_quality else ""
     lines.append(
-        f"- `data_quality` = **{_cell(archive.get('data_quality'))}**"
+        f"- `data_quality` = **{_cell(archive.get('data_quality'))}**{quality_suffix}"
         f"（confidence {_cell(archive.get('data_quality_confidence'))}）"
     )
     probabilities = archive.get("data_quality_probabilities")
@@ -154,8 +158,29 @@ def render_report(source: object, *, run_id: str, paths: Mapping[str, str]) -> s
             f"{key}={value}" for key, value in sorted(probabilities.items())
         )
         lines.append(f"- probabilities 分布：{rendered}")
+    if undetermined_quality:
+        lines.append("")
+        lines.append(
+            "> 数据质量题本身**没有过半选项**：上面这个标签是平坦分布里的最大值，不代表谱图"
+            "被判为足以支撑定性。下表中任何判定都不构成身份认定。"
+        )
     covers = archive.get("candidate_set_covers")
     lines.append(f"- `candidate_set_covers`（候选集可能不完整？）= {_cell(covers)}")
+    provider = snapshot.get("provider_truncation")
+    if isinstance(provider, dict) and provider:
+        lines.append("")
+        lines.append(
+            "> **后端声明它截断了自己的输入。** 下列请求的答案是在残缺的提示词上算出来的；"
+            "对应候选已标记 `provider_truncated`，其判定不算确定判定。原始字段见 "
+            "`snapshot.provider_truncation`。"
+        )
+        for name in sorted(provider):
+            entry = provider[name]
+            if isinstance(entry, dict):
+                detail = ", ".join(f"{key}={_cell(value)}" for key, value in sorted(entry.items()))
+            else:
+                detail = _cell(entry)
+            lines.append(f"> - {name}: {detail}")
     if archive.get("data_quality") == "uninformative":
         lines.append("")
         lines.append(

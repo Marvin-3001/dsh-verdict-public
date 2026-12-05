@@ -647,5 +647,145 @@ class IntegerSettings(unittest.TestCase):
             jev.resolve_int("max_peaks", default=20, values=values, path=path)
 
 
+class DeliverySetting(unittest.TestCase):
+    """Which transport a run takes, and the refusal when the requested one is unavailable.
+
+    The setting exists because the two paths do not report the same things back: the SDK's own
+    response models ignore fields they do not know (its ``Usage`` model is ``extra="ignore"``), so
+    a self-hosted backend that says "I truncated your input" loses that sentence on the SDK path.
+    """
+
+    def test_the_file_can_force_the_http_path(self) -> None:
+        path = settings_file("SYSTEMONE_DELIVERY=http\n")
+        with without_backend_environment():
+            config = jev.load_config(env_file=path)
+        self.assertEqual(config.delivery, "http")
+        self.assertIn("SYSTEMONE_DELIVERY", config.delivery_source or "")
+        self.assertIn(str(path), config.delivery_source or "")
+
+    def test_http_forces_the_standard_library_even_when_the_sdk_is_importable(self) -> None:
+        sdk_calls: list[int] = []
+        opened: list[int] = []
+
+        def opener(request: object, timeout: float | None = None) -> FakeResponse:
+            opened.append(1)
+            return FakeResponse(json.dumps(GOOD_RESPONSE).encode("utf-8"))
+
+        with mock.patch.object(jev, "sdk_available", return_value=True), mock.patch.object(
+            jev, "_call_via_sdk", side_effect=lambda *a, **k: sdk_calls.append(1)
+        ):
+            response = jev.judge(
+                {"a": 1}, QUESTIONS, jev.JevConfig(api_key="k", delivery="http"), opener=opener
+            )
+
+        self.assertEqual(sdk_calls, [])
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(response.delivery, "http")
+
+    def test_asking_for_the_sdk_without_it_is_refused_not_fallen_back_from(self) -> None:
+        with mock.patch.object(jev, "sdk_available", return_value=False), self.assertRaises(
+            GateError
+        ) as caught:
+            jev.judge({"a": 1}, QUESTIONS, jev.JevConfig(api_key="k", delivery="sdk"))
+
+        self.assertEqual(caught.exception.code, "BAD_CONFIG")
+        self.assertIn("delivery is 'sdk'", caught.exception.message)
+
+    def test_a_mistyped_delivery_is_refused(self) -> None:
+        with self.assertRaises(GateError) as caught:
+            jev.measure_delivery("sdkk", "the delivery setting")
+
+        self.assertEqual(caught.exception.code, "BAD_CONFIG")
+        self.assertIn("must be one of", caught.exception.message)
+
+    def test_auto_keeps_preferring_the_sdk(self) -> None:
+        with mock.patch.object(jev, "sdk_available", return_value=True):
+            self.assertTrue(jev.wants_sdk(jev.JevConfig(delivery="auto")))
+            self.assertEqual(jev.transport_label(jev.JevConfig(delivery="auto")), "typesafe_sdk")
+
+
+class ProviderTruncation(unittest.TestCase):
+    """A backend that says it did not read everything is recorded, not quietly believed.
+
+    The field is not part of the documented protocol; it is read because a backend that reports
+    its own truncation is the only source for it, and because "the answer was computed without the
+    prompt" cannot be inferred from the answers afterwards.
+    """
+
+    def test_usage_fields_are_carried_through_verbatim(self) -> None:
+        payload = dict(GOOD_RESPONSE)
+        payload["usage"] = {
+            "input_tokens": 2560,
+            "output_tokens": 0,
+            "state_tokens": 821,
+            "state_tokens_dropped": 422,
+            "truncated": True,
+            "truncated_questions": ["is_ok"],
+        }
+
+        def opener(request: object, timeout: float | None = None) -> FakeResponse:
+            return FakeResponse(json.dumps(payload).encode("utf-8"))
+
+        with mock.patch.object(jev, "sdk_available", return_value=False):
+            response = jev.judge({"a": 1}, QUESTIONS, jev.JevConfig(api_key="k"), opener=opener)
+
+        self.assertTrue(jev.declares_truncation(response))
+        self.assertEqual(response.provider_truncation["state_tokens_dropped"], 422)
+        summary = jev.describe_truncation(response)
+        self.assertIn("422", summary)
+        self.assertIn("1 question", summary)
+
+    def test_a_response_that_declares_nothing_is_not_called_complete(self) -> None:
+        def opener(request: object, timeout: float | None = None) -> FakeResponse:
+            return FakeResponse(json.dumps(GOOD_RESPONSE).encode("utf-8"))
+
+        with mock.patch.object(jev, "sdk_available", return_value=False):
+            response = jev.judge({"a": 1}, QUESTIONS, jev.JevConfig(api_key="k"), opener=opener)
+
+        self.assertEqual(response.provider_truncation, {})
+        self.assertFalse(jev.declares_truncation(response))
+
+
+class SdkClientArguments(unittest.TestCase):
+    """The SDK call forwards the configured deadline.
+
+    Left to itself the SDK uses its own 10 s default, which is shorter than a self-hosted backend
+    needs for a many-question request: a configured 300 s deadline then surfaces as a burst of
+    TIMEOUTs that voids the whole run.
+    """
+
+    def test_the_configured_timeout_reaches_the_client(self) -> None:
+        seen: list[dict[str, object]] = []
+
+        class FakeClient:
+            def __init__(self, **kwargs: object) -> None:
+                seen.append(kwargs)
+
+            def __enter__(self) -> "FakeClient":
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                return False
+
+            def system_one(self, *, state: object, model: object, questions: object) -> dict:
+                return GOOD_RESPONSE
+
+        class FakeTypesafe:
+            TypeSafeClient = FakeClient
+            Choice = staticmethod(lambda **kwargs: kwargs)
+            Noul = staticmethod(lambda **kwargs: kwargs)
+            NoulCriteria = staticmethod(lambda **kwargs: kwargs)
+            Score = staticmethod(lambda **kwargs: kwargs)
+
+        with mock.patch.dict("sys.modules", {"typesafe_sdk": FakeTypesafe}):
+            jev._call_via_sdk(
+                {"state": {"a": 1}, "model": "alias", "questions": QUESTIONS},
+                jev.JevConfig(api_key="k", timeout_s=300.0),
+            )
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["timeout"], 300.0)
+
+
 if __name__ == "__main__":
     unittest.main()

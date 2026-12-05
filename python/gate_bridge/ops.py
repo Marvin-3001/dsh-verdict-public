@@ -1276,6 +1276,30 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
         }
     )
 
+    freshness = jev.source_freshness()
+    stale = bool(freshness.get("changed_since_import"))
+    checks.append(
+        {
+            "name": "worker code",
+            "status": "warn" if stale else "ok",
+            "detail": (
+                "the resident worker imported its modules from "
+                f"'{freshness.get('package_dir')}', and those files have changed since: every "
+                "answer from this worker is still coming from the old code"
+                if stale
+                else f"the modules under '{freshness.get('package_dir')}' are unchanged since "
+                "this worker imported them"
+            ),
+            "fix": (
+                "restart the plugin (or the DSH session) so the resident worker reloads — "
+                "re-running a tool call is not enough"
+                if stale
+                else ""
+            ),
+            "facts": dict(freshness),
+        }
+    )
+
     failures = [check for check in checks if check["status"] == "fail"]
     return {
         "ok": not failures,
@@ -1453,9 +1477,43 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
     # transport fact: a run that failed — the run a reader most needs to explain — carried none.
     # A proxy setting that moved between the first and last request is itself an explanation for a
     # failure that looks like a network fault.
-    snapshot["transport"] = "typesafe_sdk" if jev.sdk_available() else "urllib"
+    snapshot["transport"] = jev.transport_label(config)
+    snapshot["delivery_setting"] = config.delivery
     snapshot["proxy"] = transport.proxy_for(config.endpoint)
     snapshot["proxy_changed_during_request"] = proxies_before != transport.proxies_in_effect()
+
+    # What the backend said about its own input, per request, verbatim. Recorded even when it said
+    # it read everything (`truncated: false`): "declared complete" and "declared nothing" are two
+    # different statements, and only the first one is evidence.
+    providers: dict[str, object] = {
+        f"request_{index}": response.provider_truncation
+        for index, response in enumerate(responses, start=1)
+        if response.provider_truncation
+    }
+    if providers:
+        snapshot["provider_truncation"] = providers
+    truncated_slices = [
+        index
+        for index, (_group, response) in enumerate(answered, start=1)
+        if jev.declares_truncation(response)
+    ]
+    if truncated_slices:
+        dropped = "; ".join(
+            filter(
+                None,
+                (
+                    jev.describe_truncation(response)
+                    for _group, response in answered
+                    if jev.declares_truncation(response)
+                ),
+            )
+        )
+        warnings.append(
+            f"{len(truncated_slices)} of {len(answered)} answered request(s) declared their own "
+            f"input truncated ({dropped or 'no detail given'}). The answers are archived as they "
+            "arrived, but a verdict computed from a truncated prompt is not a determined verdict: "
+            "those candidates are marked provider_truncated."
+        )
 
     if failures or not responses:
         error = failures[0][1] if failures else GateError(BAD_RESPONSE, "no request was sent")
@@ -1486,17 +1544,31 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
 
         per_slice = _collect_per_slice(answered, loaded, precision_ppm, max_peaks, evidence, anchor)
         verdicts = [verdict for group in per_slice for verdict in group]
+        quality_probabilities = global_quality.probabilities if global_quality else {}
+        quality_undetermined = bool(
+            quality_probabilities
+            and max(quality_probabilities.values()) <= judging.MARGINAL_CHOICE_PROBABILITY
+        )
         result = judging.GateResult(
             verdicts=judging.order_verdicts(verdicts),
             data_quality=global_quality.choice if global_quality else None,
             data_quality_confidence=global_quality.confidence if global_quality else None,
-            data_quality_probabilities=global_quality.probabilities if global_quality else {},
+            data_quality_probabilities=quality_probabilities,
+            data_quality_undetermined=quality_undetermined,
             candidate_set_covers=global_covers.noul if global_covers else None,
             model=first.model,
             delivery=first.delivery,
             snapshot=snapshot,
             warnings=warnings,
         )
+        if quality_undetermined:
+            result.warnings.append(
+                "the data-quality question was underdetermined: no option exceeded "
+                f"{judging.MARGINAL_CHOICE_PROBABILITY}, so "
+                f"'{result.data_quality}' is the argmax of a flat distribution and says nothing "
+                "about the spectrum. Treat every verdict below it as carrying no identification "
+                "weight."
+            )
         if result.candidate_set_covers is not None and result.candidate_set_covers >= judging.NOUL_YES_THRESHOLD:
             result.warnings.append(
                 "the completeness question answered that the responsible compound could "

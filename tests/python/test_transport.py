@@ -323,6 +323,33 @@ class TheCheckCarriesTheProbesVerdict(unittest.TestCase):
         self.assertIn(entry["facts"]["transport"], ("typesafe_sdk", "urllib"))
 
 
+class TheCheckNoticesAWorkerRunningStaleCode(unittest.TestCase):
+    """A resident worker keeps the modules it imported, so a code change can look like a no-op.
+
+    That is not hypothetical: a whole verification round was spent on a fix that was on disk and
+    not in the running process. Reporting the stamp is what turns "the change had no effect" into
+    "this worker is older than the file".
+    """
+
+    def test_a_freshly_imported_package_reports_itself_unchanged(self) -> None:
+        facts = jev.source_freshness()
+        self.assertFalse(facts["changed_since_import"])
+        self.assertTrue(str(facts["package_dir"]).endswith("python"))
+
+    def test_an_edited_file_makes_the_worker_stale(self) -> None:
+        with mock.patch.object(jev, "_IMPORTED_STAMP", -1):
+            facts = jev.source_freshness()
+        self.assertTrue(facts["changed_since_import"])
+
+    def test_the_doctor_carries_the_check_and_its_instruction(self) -> None:
+        with mock.patch.object(jev, "_IMPORTED_STAMP", -1):
+            report = ops.op_check({"apiKeyEnv": "DSH_GATE_TEST_KEY_THAT_IS_NOT_SET"})
+        entry = next(item for item in report["checks"] if item["name"] == "worker code")
+        self.assertEqual(entry["status"], "warn")
+        self.assertIn("restart", entry["fix"])
+        self.assertTrue(entry["facts"]["changed_since_import"])
+
+
 class TheArchiveRecordsTheTransportEvenWhenItFailed(unittest.TestCase):
     """A failed run is the run whose transport a reader most needs, and it had no record at all."""
 

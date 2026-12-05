@@ -515,5 +515,99 @@ class ArchiveAndReport(unittest.TestCase):
         self.assertIn("reject_reason=None", statements[0])
 
 
+class UndeterminedAnswers(unittest.TestCase):
+    """When an answer is not really an answer, the result has to say so.
+
+    Two separate cases, and both are about measured behaviour rather than taste: a binary answer
+    near 0.5 from a backend whose outputs carry no signal, and a backend that declares it truncated
+    the prompt the answer was computed from.
+    """
+
+    def test_a_near_tie_is_not_reported_as_a_determined_verdict(self) -> None:
+        found = make_candidates()[:1]
+        response = make_response(found)
+        request = shaping.build_request(
+            peaks=[(180.93, 40.0)],
+            candidates=found,
+            spectrum_facts={"peak_count": 1},
+            precision_ppm=3.0,
+        )
+        # 0.55/0.45: above the mapping threshold (0.5), below the determination threshold (0.6).
+        # A backend answering ~0.5 for every question lands here, and calling that "reject,
+        # confidence 0.55" is a coin-flip presented as a decision.
+        response.answers[f"{shaping.REJECT_PREFIX}{found[0].candidate_id}"].noul = 0.55
+        verdict = judging.collect(response, found, request.question_candidates).verdicts[0]
+
+        self.assertEqual(verdict.verdict, shaping.VERDICT_REJECT)
+        self.assertTrue(verdict.undetermined_verdict)
+
+    def test_a_clear_majority_is_reported_as_determined(self) -> None:
+        found = make_candidates()[:1]
+        response = make_response(found)
+        request = shaping.build_request(
+            peaks=[(180.93, 40.0)],
+            candidates=found,
+            spectrum_facts={"peak_count": 1},
+            precision_ppm=3.0,
+        )
+        response.answers[f"{shaping.REJECT_PREFIX}{found[0].candidate_id}"].noul = 0.8
+        verdict = judging.collect(response, found, request.question_candidates).verdicts[0]
+
+        self.assertEqual(verdict.verdict, shaping.VERDICT_REJECT)
+        self.assertFalse(verdict.undetermined_verdict)
+
+    def test_a_flat_data_quality_answer_is_flagged_in_the_archive_and_the_report(self) -> None:
+        found = make_candidates()[:1]
+        response = make_response(found)
+        request = shaping.build_request(
+            peaks=[(180.93, 40.0)],
+            candidates=found,
+            spectrum_facts={"peak_count": 1},
+            precision_ppm=3.0,
+        )
+        quality = response.answers[shaping.DATA_QUALITY_ID]
+        quality.choice = "informative"
+        quality.probabilities = {
+            "informative": 0.3123,
+            "marginal": 0.2563,
+            "uninformative": 0.2193,
+            "insufficient_data": 0.2121,
+        }
+        result = judging.collect(response, found, request.question_candidates)
+
+        self.assertTrue(result.data_quality_undetermined)
+        self.assertTrue(any("data-quality question was underdetermined" in w for w in result.warnings))
+        archived = result.as_dict()
+        self.assertTrue(archived["data_quality_undetermined"])
+        markdown = report.render_report(archived, run_id="g1", paths={})
+        self.assertIn("undetermined", markdown)
+
+    def test_a_declared_truncation_marks_every_verdict_undetermined(self) -> None:
+        found = make_candidates()[:2]
+        response = make_response(found)
+        response.provider_truncation = {
+            "truncated": True,
+            "state_tokens": 821,
+            "state_tokens_dropped": 422,
+            "truncated_questions": ["a", "b"],
+        }
+        request = shaping.build_request(
+            peaks=[(180.93, 40.0)],
+            candidates=found,
+            spectrum_facts={"peak_count": 1},
+            precision_ppm=3.0,
+        )
+        result = judging.collect(response, found, request.question_candidates)
+
+        for verdict in result.verdicts:
+            self.assertTrue(verdict.provider_truncated)
+            self.assertTrue(verdict.undetermined_verdict)
+        # The verdict itself is untouched: the answer arrived, the archive keeps it verbatim.
+        self.assertEqual(result.verdicts[0].verdict, shaping.VERDICT_CARRY_FORWARD)
+        archived = result.as_dict()
+        self.assertTrue(archived["verdicts"][0]["provider_truncated"])
+        self.assertTrue(any("truncated its own input" in w for w in result.warnings))
+
+
 if __name__ == "__main__":
     unittest.main()

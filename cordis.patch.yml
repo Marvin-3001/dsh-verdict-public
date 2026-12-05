@@ -28,9 +28,9 @@
         # from this file. `SYSTEMONE_API_KEY` is the canonical name; the legacy
         # `TYPESAFE_API_KEY` is still read, so an existing `.env` keeps working either way.
         apiKeyEnv: SYSTEMONE_API_KEY
-        # NOT set here on purpose: the model, the endpoint and the deadlines are meant to come
-        # from the settings file (`<plugin>/.env`), because that is what makes switching to
-        # another System One backend a one-file change. A key the settings file names is not
+        # NOT set here on purpose: the model, the endpoint, the transport (`SYSTEMONE_DELIVERY`)
+        # and the deadlines are meant to come from the settings file (`<plugin>/.env`), because
+        # that is what makes switching to another System One backend a one-file change. A key the settings file names is not
         # forwarded from here, so a value below would only be the fallback for a deployment with
         # no such file — then the plugin's own defaults apply (model `jev-latest`, 60 s).
         # See README.md "切换判定后端".

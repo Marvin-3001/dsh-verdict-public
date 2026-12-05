@@ -155,6 +155,27 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 组成，枚举会产出一个看似完整、实则无意义的候选集，因此插件在未设置该值时拒绝枚举，而不是给出
 虚假的完整性。
 
+### 传输路径与后端的自我声明（`SYSTEMONE_DELIVERY`）
+
+`.env` 里的 **`SYSTEMONE_DELIVERY`** 决定请求走哪条传输：
+
+| 值 | 行为 |
+|---|---|
+| `auto`（默认） | 能 import `typesafe-sdk` 就走 SDK，否则退回标准库 HTTP |
+| `sdk` | 强制 SDK；**SDK 不可用时直接报错**，不会悄悄换成 HTTP |
+| `http` | 强制标准库 HTTP，即使 SDK 可导入 |
+
+什么时候需要 `http`：官方 SDK 的响应模型会**丢弃它不认识的字段**（其 `Usage` 模型是
+`extra="ignore"`），因此一个在自己的 `usage` 里报告 `truncated` / `state_tokens_dropped` 的自建
+后端，在 SDK 路径上会丢掉这句话。插件在 SDK 路径上会额外读一次原始 HTTP body 把这些字段找回来，
+但如果你的后端在两条路径上行为不同，明确 pin 到 `http` 更可预测。
+
+**后端声明截断时插件怎么处理。** 插件不猜、也不装作没看见：这些字段原样写进参数快照
+（`provider_truncation`）与报告，该请求涉及的全部候选被标记 `provider_truncated`，并按
+**未确定判定**（`undetermined`）报告——判定值本身照原样保存，只是不再被称作"确定"。同理，一条
+二选一答案若最高概率不超过 `0.6`（近乎抛硬币），也会被标为未确定；数据质量题没有任何选项过半时，
+同样在报告里标出。
+
 `outputDir` 的取值顺序：**本次调用传入的参数 → 配置里 pin 的值 → 会话工作区的
 `output/dsh-verdict`**。**没有会话**（例如直接驱动 worker）时三档都取不到，插件就不发 `outputDir`：
 此时 `verdict_judge` 落到 worker 自己的工作目录，`verdict_report` 不写报告文件（markdown 仍在返回值里）。

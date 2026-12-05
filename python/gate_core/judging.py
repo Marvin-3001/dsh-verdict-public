@@ -25,7 +25,7 @@ from typing import Sequence
 
 from . import shaping
 from .candidates import Candidate
-from .jev import JevAnswer, JevResponse
+from .jev import JevAnswer, JevResponse, declares_truncation, describe_truncation
 from .rounding import rounded
 
 #: Per-candidate status values. These reach the archive and the report.
@@ -72,6 +72,19 @@ NOUL_YES_THRESHOLD = 0.5
 #: as "ask for the comparison" rather than as a pass or a fail.
 MARGINAL_CHOICE_PROBABILITY = 0.5
 
+#: Probability a candidate's derived two-way outcome must **exceed** for the verdict to be
+#: reported as determined. It is deliberately higher than :data:`NOUL_YES_THRESHOLD`: that
+#: constant decides *which* verdict an answer maps to, while this one decides whether the answer
+#: is worth calling a verdict at all.
+#:
+#: ``0.6`` is chosen against measured behaviour, not taste. A backend whose answers carry no
+#: signal returns 0.49–0.60 for every question; at a 0.5 boundary each of those becomes a
+#: "determined" reject with confidence 0.59, which is a coin-flip wearing the label of a
+#: decision. A binary answer of 55/45 cannot support a rejection, and saying so is the whole
+#: point of the flag. This is a threshold on the *answer*, not on the candidate: a flagged
+#: verdict is still archived verbatim, it is only refused the word "determined".
+UNDETERMINED_MAX_PROBABILITY = 0.6
+
 
 @dataclass
 class CandidateVerdict:
@@ -92,8 +105,12 @@ class CandidateVerdict:
     mass_error_acceptable: float | None = None
     isotope_consistent: float | None = None
     #: True when the winning option's probability is below
-    #: :data:`MARGINAL_CHOICE_PROBABILITY`, meaning the question was underdetermined.
+    #: :data:`UNDETERMINED_MAX_PROBABILITY`, meaning the question was underdetermined.
     undetermined_verdict: bool = False
+    #: True when the backend declared that it truncated its own input for this answer. The
+    #: verdict is kept as it arrived, but it cannot be called determined when the answer was
+    #: computed without the whole prompt.
+    provider_truncated: bool = False
     notes: list[str] = field(default_factory=list)
     error: dict[str, str] | None = None
 
@@ -120,11 +137,19 @@ class CandidateVerdict:
         if self.undetermined_verdict:
             value["undetermined_verdict"] = True
             value["undetermined_note"] = (
-                "the winning option's probability was below "
-                f"{MARGINAL_CHOICE_PROBABILITY}, so no option dominated. The verdict above is "
-                "the argmax of a flat distribution and is reported for completeness, not as a "
+                "the winning option's probability was at or below "
+                f"{UNDETERMINED_MAX_PROBABILITY}, so no option dominated. The verdict above is "
+                "the argmax of a near-tie and is reported for completeness, not as a "
                 "determined outcome. Score this candidate against an alternative rather than "
                 "relying on this answer."
+            )
+        if self.provider_truncated:
+            value["provider_truncated"] = True
+            value["provider_truncated_note"] = (
+                "the backend declared that it truncated its own input for this answer (see the "
+                "snapshot's provider_truncation), so the answer may have been produced without "
+                "the whole state or question. It is archived as it arrived; it is not a "
+                "determined outcome."
             )
         if self.probabilities:
             value["probabilities"] = {
@@ -145,6 +170,10 @@ class GateResult:
     data_quality: str | None = None
     data_quality_confidence: float | None = None
     data_quality_probabilities: dict[str, float] = field(default_factory=dict)
+    #: True when the data-quality Choice answer was itself a near-tie: no option exceeded
+    #: :data:`MARGINAL_CHOICE_PROBABILITY`. The chosen label is kept, but a reader must not treat
+    #: "informative" on a 0.31/0.26 split as the spectrum having been judged informative.
+    data_quality_undetermined: bool = False
     candidate_set_covers: float | None = None
     model: str | None = None
     delivery: str = ""
@@ -193,6 +222,13 @@ class GateResult:
             value["data_quality_probabilities"] = {
                 key: round(number, 4) for key, number in self.data_quality_probabilities.items()
             }
+        if self.data_quality_undetermined:
+            value["data_quality_undetermined"] = True
+            value["data_quality_undetermined_note"] = (
+                "no option for the data-quality question exceeded "
+                f"{MARGINAL_CHOICE_PROBABILITY}, so the label above is the argmax of a flat "
+                "distribution rather than a judgement about the spectrum."
+            )
         if self.candidate_set_covers is not None:
             value["candidate_set_covers"] = round(self.candidate_set_covers, 4)
         if self.model is not None:
@@ -333,18 +369,36 @@ def collect(
         # so no reader mistakes it for an endorsement. The flag is the only thing that marks it:
         # re-labelling the verdict itself would make the archive disagree with the answer it came
         # from, and the reader contract promises the verdict is what arrived.
-        verdict.undetermined_verdict = max(probabilities.values()) <= MARGINAL_CHOICE_PROBABILITY
+        verdict.undetermined_verdict = (
+            max(probabilities.values()) <= UNDETERMINED_MAX_PROBABILITY
+        )
+        if declares_truncation(response):
+            # The backend says it did not read everything it was sent. The answer still arrived,
+            # and it is archived verbatim — but it cannot be called a determined verdict when the
+            # question it answers may have been cut off before the model saw it.
+            verdict.provider_truncated = True
+            verdict.undetermined_verdict = True
         verdict.reject_reason = _reject_reason(verdict)
         verdicts.append(verdict)
 
     quality = response.answers.get(shaping.DATA_QUALITY_ID)
     covers = response.answers.get(shaping.CANDIDATE_SET_COVERS_ID)
 
+    quality_probabilities = quality.probabilities if quality else {}
+    # The same rule the candidate verdicts use, applied to the only Choice answer in the request.
+    # A flat four-way answer is not a judgement about the spectrum, and reporting "informative"
+    # without saying so is how a coin-flip becomes a premise for every verdict below it.
+    quality_undetermined = bool(
+        quality_probabilities
+        and max(quality_probabilities.values()) <= MARGINAL_CHOICE_PROBABILITY
+    )
+
     result = GateResult(
         verdicts=order_verdicts(verdicts),
         data_quality=quality.choice if quality else None,
         data_quality_confidence=quality.confidence if quality else None,
-        data_quality_probabilities=quality.probabilities if quality else {},
+        data_quality_probabilities=quality_probabilities,
+        data_quality_undetermined=quality_undetermined,
         candidate_set_covers=covers.noul if covers else None,
         model=response.model,
         delivery=response.delivery,
@@ -353,6 +407,13 @@ def collect(
         snapshot=snapshot if snapshot is not None else {},
         warnings=list(warnings),
     )
+    if quality_undetermined:
+        result.warnings.append(
+            "the data-quality question was underdetermined: no option exceeded "
+            f"{MARGINAL_CHOICE_PROBABILITY}, so '{result.data_quality}' is the argmax of a flat "
+            "distribution and says nothing about the spectrum. Treat every verdict below it as "
+            "carrying no identification weight."
+        )
     if result.candidate_set_covers is not None and result.candidate_set_covers >= NOUL_YES_THRESHOLD:
         result.warnings.append(
             "the completeness question answered that the responsible compound could "
@@ -367,6 +428,13 @@ def collect(
             "answer and carries no weight either way. A candidate judged on its own, with nothing "
             "to compare it against, is underdetermined by construction — scoring candidates "
             "against one another is what makes the answer informative."
+        )
+    if declares_truncation(response):
+        result.warnings.append(
+            "the backend declared that it truncated its own input for this request "
+            f"({describe_truncation(response) or 'it did not say what it dropped'}); the answers "
+            "are archived as they arrived, and every verdict from this request is marked "
+            "provider_truncated and undetermined."
         )
     if not result.usable_for_identification and result.carried_forward:
         result.warnings.append(

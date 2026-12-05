@@ -130,7 +130,12 @@ class EnumeratedArchive(unittest.TestCase):
         spectrum_path = directory / "peaks.csv"
         spectrum_path.write_text(PEAKS, encoding="utf-8")
         config = jev.JevConfig(model="jev-test")
-        with mock.patch.object(ops.jev, "load_config", return_value=config), mock.patch.object(
+        # The settings file beside the plugin is *not* read here: a unit test that inherited the
+        # developer's `.env` (a different `MAX_CANDIDATES_PER_REQUEST`, say) would assert against
+        # whatever that file happens to hold, and pass or fail for a reason unrelated to the code.
+        with mock.patch.object(
+            ops.jev, "load_env_file", return_value=({}, pathlib.Path("test.env"))
+        ), mock.patch.object(ops.jev, "load_config", return_value=config), mock.patch.object(
             ops.jev, "judge", side_effect=answering_judge
         ):
             return ops.op_run_gate(
@@ -448,6 +453,70 @@ class ArtifactPaths(unittest.TestCase):
             self.assertEqual(
                 written[f"questions_p{index}"],
                 str(pathlib.Path("/tmp/out/questions/g1-p{}.questions.json".format(index))),
+            )
+
+
+class ProviderTruncationOnDisk(unittest.TestCase):
+    """A backend's own truncation notice has to reach the snapshot, the report and the verdict.
+
+    Nothing in the answers can be used to reconstruct it afterwards: the answers look exactly like
+    answers computed from the whole prompt. Losing this field is therefore how "the model never saw
+    the question" becomes "the model judged the candidate".
+    """
+
+    def test_the_notice_reaches_the_snapshot_the_report_and_the_verdicts(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_directory:
+            directory = pathlib.Path(raw_directory)
+            spectrum_path = directory / "peaks.csv"
+            spectrum_path.write_text(PEAKS, encoding="utf-8")
+            hits_path = directory / "hits.csv"
+            hits_path.write_text(hits_table(1), encoding="utf-8")
+
+            def truncated_judge(state: object, questions: dict, config: object) -> JevResponse:
+                response = answering_judge(state, questions, config)
+                response.provider_truncation = {
+                    "truncated": True,
+                    "state_tokens": 821,
+                    "state_tokens_dropped": 422,
+                    "truncated_questions": sorted(questions),
+                }
+                return response
+
+            with mock.patch.object(
+                ops.jev, "load_env_file", return_value=({}, pathlib.Path("test.env"))
+            ), mock.patch.object(
+                ops.jev, "load_config", return_value=jev.JevConfig(model="jev-test")
+            ), mock.patch.object(ops.jev, "judge", side_effect=truncated_judge):
+                result = ops.op_run_gate(
+                    {
+                        "source": str(spectrum_path),
+                        "hitTable": str(hits_path),
+                        "precursorMz": 79.0548,
+                        "precisionPpm": 5.0,
+                        "outputDir": str(directory),
+                    }
+                )
+
+            snapshot = json.loads(
+                pathlib.Path(result["paths"]["snapshot"]).read_text(encoding="utf-8")
+            )
+            self.assertTrue(snapshot["provider_truncation"]["request_1"]["truncated"])
+            self.assertEqual(
+                snapshot["provider_truncation"]["request_1"]["state_tokens_dropped"], 422
+            )
+
+            markdown = pathlib.Path(result["paths"]["report"]).read_text(encoding="utf-8")
+            self.assertIn("provider_truncation", markdown)
+            self.assertIn("截断了自己的输入", markdown)
+
+            archived = json.loads(
+                pathlib.Path(result["paths"]["result"]).read_text(encoding="utf-8")
+            )
+            for verdict in archived["verdicts"]:
+                self.assertTrue(verdict.get("provider_truncated"))
+                self.assertTrue(verdict.get("undetermined_verdict"))
+            self.assertTrue(
+                any("declared their own input truncated" in w for w in result["warnings"])
             )
 
 
