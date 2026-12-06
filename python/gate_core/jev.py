@@ -66,6 +66,18 @@ LEGACY_ENV_PREFIX = "TYPESAFE_"
 #: never has to live in a plugin configuration file.
 DEFAULT_API_KEY_ENV = f"{ENV_PREFIX}API_KEY"
 
+#: Optional request field some self-hosted backends accept, giving the model a wider input window
+#: than its checkpoint's own default. It is **not** part of the documented System One protocol, so
+#: it is sent only when the deployment names it — a hosted backend must never receive a field the
+#: protocol does not define.
+#:
+#: Why it exists: laya's shipped ``rl-agent`` checkpoint declares ``max_len: 512``, which leaves
+#: room for roughly 400 state tokens. This plugin's state is 900–1400 tokens for a normal
+#: candidate set, so two thirds of the explanation — the candidate's formula, error, isotope
+#: pattern — never reaches the model. Measured on one 11-candidate run: 941 of 1340 state tokens
+#: dropped at the default, 429 at ``max_len=1024``, none at ``max_len=2048``.
+MAX_LEN_SETTING = f"{ENV_PREFIX}MAX_LEN"
+
 #: Every setting that may come from the environment or the ``.env`` file, as the variable names
 #: to try **in order**: canonical name first, legacy alias second. A setting with one name has a
 #: one-element tuple. Adding a backend adds a value here, never a new code path — every setting
@@ -76,6 +88,7 @@ ENV_SETTINGS: dict[str, tuple[str, ...]] = {
     "model": (f"{ENV_PREFIX}MODEL", f"{LEGACY_ENV_PREFIX}MODEL"),
     "timeout_ms": (f"{ENV_PREFIX}TIMEOUT_MS",),
     "delivery": (f"{ENV_PREFIX}DELIVERY",),
+    "max_len": (MAX_LEN_SETTING,),
     "max_peaks": (f"{ENV_PREFIX}MAX_PEAKS",),
     "max_candidates_total": (f"{ENV_PREFIX}MAX_CANDIDATES_TOTAL",),
     "max_candidates_per_request": (f"{ENV_PREFIX}MAX_CANDIDATES_PER_REQUEST",),
@@ -142,6 +155,10 @@ class JevConfig:
     #: ``auto`` / ``sdk`` / ``http``. Recorded so a run says which path it took *before* it
     #: answers; the per-response ``delivery`` says which one actually answered.
     delivery: str = DEFAULT_DELIVERY
+    #: Optional ``max_len`` for the request body (a backend extension, see
+    #: :data:`MAX_LEN_SETTING`). ``None`` means "send no such field", which is the only safe
+    #: default for the documented protocol.
+    max_len: int | None = None
     #: Where each value was found, for diagnostics. Never a key. "default" means nothing named
     #: it. These exist so a reader can tell *which layer won* after a backend switch, instead of
     #: inferring it from a 401.
@@ -150,6 +167,7 @@ class JevConfig:
     base_url_source: str = "default"
     timeout_source: str = "default"
     delivery_source: str = "default"
+    max_len_source: str = "default"
 
     @property
     def endpoint(self) -> str:
@@ -317,6 +335,18 @@ def measure_delivery(value: object, source: str) -> str:
     return text
 
 
+def _positive_int(value: object, source: str) -> int:
+    """A positive whole number, refusing anything else rather than substituting a default."""
+
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError) as error:
+        raise GateError(BAD_CONFIG, f"{source} holds {value!r}, which is not a whole number") from error
+    if number <= 0:
+        raise GateError(BAD_CONFIG, f"{source} is {value!r}, which is not a positive integer")
+    return number
+
+
 def load_config(
     *,
     api_key_env: str = DEFAULT_API_KEY_ENV,
@@ -324,6 +354,7 @@ def load_config(
     base_url: str | None = None,
     timeout_s: float | None = None,
     delivery: str | None = None,
+    max_len: int | None = None,
     env_file: pathlib.Path | None = None,
 ) -> JevConfig:
     """Resolve where to send a request, with which credentials, and how long to wait.
@@ -346,6 +377,7 @@ def load_config(
     file_base, base_source = resolve_setting("base_url", values=values, path=path)
     file_timeout, timeout_source = resolve_setting("timeout_ms", values=values, path=path)
     file_delivery, delivery_source = resolve_setting("delivery", values=values, path=path)
+    file_max_len, max_len_source = resolve_setting("max_len", values=values, path=path)
 
     given_model = (model or "").strip()
     given_base = (base_url or "").strip()
@@ -360,6 +392,14 @@ def load_config(
         resolved_delivery = measure_delivery(file_delivery, delivery_source or "the .env file")
     else:
         resolved_delivery, delivery_source = DEFAULT_DELIVERY, "default"
+
+    if max_len is not None:
+        resolved_max_len = _positive_int(max_len, "the max_len parameter")
+        max_len_source = "parameter"
+    elif file_max_len is not None:
+        resolved_max_len = _positive_int(file_max_len, max_len_source or "the .env file")
+    else:
+        resolved_max_len = None
 
     if timeout_s is not None:
         resolved_timeout: float = _positive_seconds(timeout_s, "the timeout_s parameter")
@@ -377,11 +417,13 @@ def load_config(
         timeout_s=resolved_timeout,
         attempts=DEFAULT_ATTEMPTS,
         delivery=resolved_delivery,
+        max_len=resolved_max_len,
         key_source=key_source or "unset",
         model_source="parameter" if given_model else (model_source or "default"),
         base_url_source="parameter" if given_base else (base_source or "default"),
         timeout_source=timeout_source or "default",
         delivery_source=delivery_source or "default",
+        max_len_source=(max_len_source or "default") if resolved_max_len is not None else "unset",
     )
 
 
@@ -474,6 +516,8 @@ def describe_environment(config: JevConfig) -> dict[str, object]:
         "delivery": chosen,
         "delivery_setting": config.delivery,
         "delivery_source": config.delivery_source,
+        "max_len": config.max_len,
+        "max_len_source": config.max_len_source,
         "code": source_freshness(),
     }
 
@@ -589,6 +633,10 @@ def judge(
         )
 
     payload = {"state": state, "model": config.model, "questions": questions}
+    if config.max_len is not None:
+        # Opt-in: a field the documented protocol does not define. It is what lets a self-hosted
+        # backend's model see the whole state instead of the first ~400 tokens of it.
+        payload["max_len"] = config.max_len
     last_error: Exception | None = None
     via_sdk = wants_sdk(config)
 
@@ -642,6 +690,13 @@ def _call_via_sdk(payload: dict[str, object], config: JevConfig) -> dict[str, ob
         raise GateError(SDK_MISSING, str(error)) from error
 
     typed = _to_sdk_questions(payload.get("questions"))
+    # The SDK names its own arguments, so a protocol extension cannot be passed positionally: it
+    # goes through `extra_body`, which the client merges into the request body after
+    # state/model/questions. Without this the setting would silently apply to the HTTP path only —
+    # and the first run with it looked exactly like the setting having no effect.
+    extra_body: dict[str, object] = {}
+    if config.max_len is not None:
+        extra_body["max_len"] = config.max_len
     try:
         # The timeout is forwarded explicitly. Left to itself the SDK uses its own default (10
         # s), which is shorter than a self-hosted backend needs for a many-question request —
@@ -654,6 +709,7 @@ def _call_via_sdk(payload: dict[str, object], config: JevConfig) -> dict[str, ob
                 state=payload["state"],
                 model=config.model,
                 questions=typed,
+                **({"extra_body": extra_body} if extra_body else {}),
             )
     except Exception as error:  # noqa: BLE001 - the SDK's exception types are its own
         raise _classify_transport_error(error) from error

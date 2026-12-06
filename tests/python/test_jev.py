@@ -756,6 +756,7 @@ class SdkClientArguments(unittest.TestCase):
 
     def test_the_configured_timeout_reaches_the_client(self) -> None:
         seen: list[dict[str, object]] = []
+        calls: list[dict[str, object]] = []
 
         class FakeClient:
             def __init__(self, **kwargs: object) -> None:
@@ -767,7 +768,8 @@ class SdkClientArguments(unittest.TestCase):
             def __exit__(self, *exc: object) -> bool:
                 return False
 
-            def system_one(self, *, state: object, model: object, questions: object) -> dict:
+            def system_one(self, **kwargs: object) -> dict:
+                calls.append(kwargs)
                 return GOOD_RESPONSE
 
         class FakeTypesafe:
@@ -785,6 +787,84 @@ class SdkClientArguments(unittest.TestCase):
 
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0]["timeout"], 300.0)
+        # Nothing extra by default: the hosted protocol defines no such field.
+        self.assertNotIn("extra_body", calls[0])
+
+    def test_max_len_goes_through_extra_body_on_the_sdk_path(self) -> None:
+        """Otherwise the setting would apply to one transport and silently not the other."""
+
+        calls: list[dict[str, object]] = []
+
+        class FakeClient:
+            def __init__(self, **kwargs: object) -> None:
+                pass
+
+            def __enter__(self) -> "FakeClient":
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                return False
+
+            def system_one(self, **kwargs: object) -> dict:
+                calls.append(kwargs)
+                return GOOD_RESPONSE
+
+        class FakeTypesafe:
+            TypeSafeClient = FakeClient
+            Choice = staticmethod(lambda **kwargs: kwargs)
+            Noul = staticmethod(lambda **kwargs: kwargs)
+            NoulCriteria = staticmethod(lambda **kwargs: kwargs)
+            Score = staticmethod(lambda **kwargs: kwargs)
+
+        with mock.patch.dict("sys.modules", {"typesafe_sdk": FakeTypesafe}):
+            jev._call_via_sdk(
+                {"state": {"a": 1}, "model": "alias", "questions": QUESTIONS},
+                jev.JevConfig(api_key="k", timeout_s=60.0, max_len=2048),
+            )
+
+        self.assertEqual(calls[0]["extra_body"], {"max_len": 2048})
+
+
+class MaxLenRequestField(unittest.TestCase):
+    """An optional request field that widens the backend's window, sent only when asked for.
+
+    It is not part of the documented protocol, so it must never appear by default: the hosted
+    backend would be receiving a field its contract does not define. On a self-hosted backend it
+    is the difference between the model seeing the candidate and seeing only the first ~400
+    tokens of state.
+    """
+
+    def capture(self, config: jev.JevConfig) -> dict:
+        seen: dict = {}
+
+        def opener(request: object, timeout: float | None = None) -> FakeResponse:
+            seen["body"] = json.loads(getattr(request, "data").decode("utf-8"))
+            return FakeResponse(json.dumps(GOOD_RESPONSE).encode("utf-8"))
+
+        with mock.patch.object(jev, "sdk_available", return_value=False):
+            jev.judge({"a": 1}, QUESTIONS, config, opener=opener)
+        return seen["body"]
+
+    def test_nothing_is_sent_by_default(self) -> None:
+        body = self.capture(jev.JevConfig(api_key="k"))
+        self.assertNotIn("max_len", body)
+
+    def test_the_configured_value_reaches_the_request(self) -> None:
+        body = self.capture(jev.JevConfig(api_key="k", max_len=2048))
+        self.assertEqual(body["max_len"], 2048)
+
+    def test_the_settings_file_names_it_and_says_so(self) -> None:
+        path = settings_file("SYSTEMONE_MAX_LEN=2048\n")
+        with without_backend_environment():
+            config = jev.load_config(env_file=path)
+        self.assertEqual(config.max_len, 2048)
+        self.assertIn("SYSTEMONE_MAX_LEN", config.max_len_source or "")
+
+    def test_a_bad_value_is_refused(self) -> None:
+        path = settings_file("SYSTEMONE_MAX_LEN=wide\n")
+        with without_backend_environment(), self.assertRaises(GateError) as caught:
+            jev.load_config(env_file=path)
+        self.assertEqual(caught.exception.code, "BAD_CONFIG")
 
 
 if __name__ == "__main__":

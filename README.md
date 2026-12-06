@@ -176,6 +176,19 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 二选一答案若最高概率不超过 `0.6`（近乎抛硬币），也会被标为未确定；数据质量题没有任何选项过半时，
 同样在报告里标出。
 
+**`SYSTEMONE_MAX_LEN`：给后端更大的输入窗口（自建后端专用）。** 有些自建后端的检查点窗口很小
+（laya 随包发布的 `rl-agent` 是 `max_len: 512`，只放得下约 400 个 state token），而本插件的
+state 可能很大，于是候选的公式、误差、同位素被整段截掉——后端会在 `usage` 里自述，
+插件据此把判定标成未确定。在 `.env` 里设：
+
+```ini
+SYSTEMONE_MAX_LEN=2048
+```
+
+插件会把 `max_len` 放进请求体（这是后端扩展字段，**不是** System One 协议的一部分，所以默认不发送，
+只用托管后端时不要设）。默认设置下 state 可能被截断，调大上限可以减少截断。
+上限由后端自己的 `LAYA_MAX_TOKEN_BUDGET`（laya 默认 8192）决定。
+
 `outputDir` 的取值顺序：**本次调用传入的参数 → 配置里 pin 的值 → 会话工作区的
 `output/dsh-verdict`**。**没有会话**（例如直接驱动 worker）时三档都取不到，插件就不发 `outputDir`：
 此时 `verdict_judge` 落到 worker 自己的工作目录，`verdict_report` 不写报告文件（markdown 仍在返回值里）。

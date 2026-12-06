@@ -1479,6 +1479,10 @@ def op_run_gate(args: dict[str, Any]) -> dict[str, Any]:
     # failure that looks like a network fault.
     snapshot["transport"] = jev.transport_label(config)
     snapshot["delivery_setting"] = config.delivery
+    if config.max_len is not None:
+        # Recorded because it changes what the backend could see, so a run with and a run without
+        # it are not comparable — and because "why did the truncation stop?" is answered here.
+        snapshot["max_len"] = config.max_len
     snapshot["proxy"] = transport.proxy_for(config.endpoint)
     snapshot["proxy_changed_during_request"] = proxies_before != transport.proxies_in_effect()
 
