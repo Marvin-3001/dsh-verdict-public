@@ -11,10 +11,10 @@
 #       pythonPath: <plugin>/.venv/Scripts/python.exe
 #       precisionPpm: 3
 #
-# The API key NEVER goes here. This plugin reads it from an environment variable
+# A credential for the judgement backend NEVER goes here. The plugin reads it from an environment variable
 # (default SYSTEMONE_API_KEY; TYPESAFE_API_KEY is a legacy alias), which you can set
 # in the shell, in the profile, or in a .env file next to this plugin's package.json.
-# See README.md "配置 API key".
+# See README.md "配置判定后端的 key".
 #
 # A patch replaces this whole `config` block, so a deployment that overrides the
 # row must restate every key it still wants.
@@ -32,11 +32,12 @@
         # and the deadlines are meant to come from the settings file (`<plugin>/.env`), because
         # that is what makes switching to another System One backend a one-file change. A key the settings file names is not
         # forwarded from here, so a value below would only be the fallback for a deployment with
-        # no such file — then the plugin's own defaults apply (model `jev-latest`, 60 s).
+        # no such file — then the plugin's hosted-backend defaults apply
+        # (https://api.typesafe.ai, model `jev-latest`, 60 s).
         # See README.md "切换判定后端".
         #
-        # Bound on one judgement. The API is stateless HTTP request/response, so a whole
-        # judgement fits inside this.
+        # Bound on one judgement. The judgement backend is a stateless HTTP
+        # request/response service, so a whole judgement fits inside this.
         requestTimeoutMs: 60000
         # Candidates packed into one request. Each candidate becomes one question,
         # and every question sees the same state, so the request token budget is what

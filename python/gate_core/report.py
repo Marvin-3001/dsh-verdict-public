@@ -21,8 +21,8 @@ from . import judging, shaping
 
 #: The block that constrains how the report may be restated. Fixed wording, fixed
 #: position, and asserted by the tests: it is a contract, not a preamble.
-READER_CONTRACT = """> **This report's conclusions were produced by code and by the TypeSafe model, not by
-> whoever reads this file.**
+READER_CONTRACT = """> **This report's conclusions were produced by code and by the configured judgement
+> backend's model, not by whoever reads this file.**
 >
 > When restating the results: keep `verdict`, `confidence` and `reject_reason` verbatim.
 > Do not reword them, do not merge two candidates into one statement, and do not raise

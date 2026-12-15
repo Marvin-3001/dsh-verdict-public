@@ -1023,7 +1023,7 @@ def op_ping(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _probe_endpoint(base_url: str, timeout_s: float = 10.0) -> tuple[bool, str, dict[str, Any]]:
-    """Whether the API host can be reached at all, with no credentials sent.
+    """Whether the judgement-backend host can be reached at all, with no credentials sent.
 
     This is a deliberately crude reachability probe, and it is here because the two failures
     it distinguishes look identical from the tool layer and need opposite responses:
@@ -1131,12 +1131,14 @@ def _reachability_fix(facts: dict[str, Any], reachable: bool) -> str:
         )
     if code == PROXY_AUTH:
         return (
-            "a proxy in front of the API wants its own credentials: fix the proxy configuration. "
+            "a proxy in front of the judgement backend wants its own credentials: fix the proxy "
+            "configuration. "
             "The API key is not involved."
         )
     if not reachable:
         return (
-            "check the proxy, the TLS trust store and outbound access to the API host. "
+            "check the proxy, the TLS trust store and outbound access to the judgement-backend "
+            "host. "
             "This is an unauthenticated HEAD request: a 401 or 403 means the host IS "
             "reachable and the credentials are a separate question."
         )
@@ -1309,8 +1311,9 @@ def op_check(args: dict[str, Any]) -> dict[str, Any]:
         "note": (
             "This check reports the environment; it never changes it. "
             + (
-                "Reachability was probed with one unauthenticated request to the API host — no "
-                "credentials are sent, which is the only reason it can be reported here at all. "
+                "Reachability was probed with one unauthenticated request to the configured "
+                "judgement-backend host — no credentials are sent, which is the only reason it "
+                "can be reported here at all. "
                 "Pass probeEndpoint=false for a check that touches no network. "
                 if probe_requested
                 else "Reachability was not probed (probeEndpoint=false), so this check touched "

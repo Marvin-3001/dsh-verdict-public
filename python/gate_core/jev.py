@@ -626,7 +626,7 @@ def judge(
     if config.api_key is None:
         raise GateError(
             NO_API_KEY,
-            f"no TypeSafe API key is configured, so nothing can be judged. Set the "
+            f"no judgement-backend API key is configured, so nothing can be judged. Set the "
             f"{config.api_key_env} environment variable, or put it in a .env file next to "
             "the plugin's package.json (see README). `verdict_doctor` reports this state "
             "without changing anything, and `verdict_preview` needs no key at all.",

@@ -1,13 +1,17 @@
 # dsh-verdict
 
-把一个**已存在的候选集**交给 [TypeSafe](https://docs.typesafe.ai) 的 Jev 模型逐个判定，产出可复现的
-判定档案 —— 作为工具提供给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。
+把一个**已存在的候选集**交给一个 System One 协议的判定后端逐个判定，产出可复现的判定档案 ——
+作为工具提供给 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。
+
+判定后端可以托管，也可以自建：默认是 [TypeSafe](https://docs.typesafe.ai) 的托管 Jev 服务；
+同一协议的自建实现（例如开源 [laya](https://github.com/NandhaKishorM/laya) 的 `laya-serve`）
+也可以替换进来。**是否需要外网、是否收费、是否需要 key，取决于配置的后端，而不是本插件本身。**
 
 它回答谱图分析里通常被跳过的一步：**这个候选该不该信**。判断依据不是模型自己的印象，而是本插件
-先算好的数字（质量误差、RDBE、理论同位素包络）；Jev 只判断这些已算好的值在给定情境下是否可接受。
+先算好的数字（质量误差、RDBE、理论同位素包络）；判定模型只判断这些已算好的值在给定情境下是否可接受。
 
 同一个化学内核还提供**两族工具**：`verdict_*` 是判定链（会改变结论），`formula_*` 是确定性事实
-（只算，不判定）。后者不需要 key、不触网、不调模型。
+（只算，不判定）。后者在本地计算，不需要 key、不触网、不调模型。
 
 候选有两个来源，且都必须可复现：
 
@@ -20,24 +24,27 @@
 
 ## 提供的工具
 
-| 工具 | 作用 | 触网 | 需要 key |
+| 工具 | 作用 | 发后端请求 | 需要 key |
 |---|---|---|---|
-| `verdict_doctor` | **排障体检**：key、SDK、化学工具箱（RDKit）、输出目录可写性、是否配了质量精度；可达性用一次未认证请求探测（`probeEndpoint=false` 可关）。**从不修复任何设置**，**调用失败时用它**，不是每次必跑 | 仅此一次探测（可关） | 否 |
-| `verdict_preview` | **免费入口**：只整形，不发送、不落盘；产出 `verdict_judge` 会发出的 state 与 questions，以及 token 预算。**接受但忽略** `outputDir` | 否 | 否 |
-| `verdict_judge` | **付费**主流程：整形 → 调用 Jev → 按质量误差排序 → 落盘档案 → 渲染报告。先跑 `verdict_preview` 看它要发什么 | 是 | 是 |
-| `verdict_report` | 只重读一份已有档案并重新渲染报告（不调用 API、不重新判定） | 否 | 否 |
+| `verdict_doctor` | **排障体检**：key、SDK、化学工具箱（RDKit）、输出目录可写性、是否配了质量精度；可达性用一次未认证请求探测（`probeEndpoint=false` 可关）。**从不修复任何设置**，**调用失败时用它**，不是每次必跑 | 仅可选的探测（可关） | 否（只检查 key 是否存在） |
+| `verdict_preview` | **入口**：只整形，不发送、不落盘；产出 `verdict_judge` 会发出的 state 与 questions，以及 token 预算。**接受但忽略** `outputDir` | 否 | 否 |
+| `verdict_judge` | **判定主流程**：整形 → 调用配置的判定后端 → 按质量误差排序 → 落盘档案 → 渲染报告。先跑 `verdict_preview` 看它要发什么 | 是，发往当前配置的 System One 后端 | 是（插件要求配置一个非空 key 值；后端是否校验由后端决定） |
+| `verdict_report` | 只重读一份已有档案并重新渲染报告（不调用后端、不重新判定） | 否 | 否 |
 | `formula_describe` | 式子（可批量，上限 20）→ Hill 式、逐组分组成、净电荷、单同位素质量（按 IUPAC 取最丰同位素）、平均质量、RDBE（不可定义时缺席并说明）、理论同位素包络（M+1/M+2 的绝对概率与相对 M+0 的比值，以及更轻同位素产生的 M−2/M，如 Fe） | 否 | 否 |
 | `formula_enumerate` | 观测 m/z + 质量精度（+ 加合物、元素范围）→ 候选组成、质量误差、RDBE、理论同位素，并报出实际搜索的范围与各过滤器的计数 | 否 | 否 |
 
-推荐路径：先跑 `verdict_preview`（免费、不触网）看整形；要算质量或组成用 `formula_describe` /
-`formula_enumerate`（也免费）。`verdict_judge` 会真发请求、可能计费。
+判定后端默认是托管的 TypeSafe Jev，也可以换成自建服务（见「切换判定后端」）。**是否收费、是否离开本机，
+取决于该后端**；本插件自身不收费。
+
+推荐路径：先跑 `verdict_preview`（不发请求、不写文件）看整形；要算质量或组成用 `formula_describe` /
+`formula_enumerate`（本地计算）。`verdict_judge` 会把请求发往当前配置的后端并落盘档案。
 
 ## 准备清单
 
 | # | 需要什么 | 谁提供 |
 |---|---|---|
 | 1 | **Windows**（已验平台） | 插件只在此平台验证过；解释器探测已处理 POSIX 路径，但未验证。`npm test` 的 Python 部分只适用于 Windows |
-| 2 | **TypeSafe API key** | 在 [console.typesafe.ai](https://console.typesafe.ai) 申请。没有 key 时除 `verdict_judge` 外全部可用 |
+| 2 | **判定后端** | 默认是托管的 [TypeSafe Jev](https://docs.typesafe.ai)：需要外网、可能按调用计费，key 在 [console.typesafe.ai](https://console.typesafe.ai) 申请。也可以换成自建 System One 兼容服务（例如 laya-serve，见「切换判定后端」）。**没有 key 时除 `verdict_judge` 外全部可用** |
 | 3 | **Python 3.11+**，装进插件自身的 `.venv` | 见"安装 → 2. Python 环境" |
 | 4 | **RDKit（必需）** | 在 `requirements.txt` 里。周期表、同位素质量/丰度与原子量都来自它；缺了它 `verdict_doctor` 报 fail，化学入口报 `TOOLKIT_UNAVAILABLE`，**不会**退回一份手写表 |
 | 5 | **DeepSeek Harness**（`dsh`）与一个 profile | 你的环境 |
@@ -90,9 +97,10 @@ python -m venv .venv
 
 任一个报 `ModuleNotFoundError` 插件仍可用，`verdict_doctor` 会相应报 warn 而不是 fail。
 
-### 3. 配置 API key
+### 3. 配置判定后端的 key
 
-key 不进仓库、不进 profile、不进 bundle patch。两种方式按优先级任选：
+key 不进仓库、不进 profile、不进 bundle patch。key 是给**当前配置的判定后端**用的；插件在发送判定前
+要求 `SYSTEMONE_API_KEY` 有一个非空值——如果你的后端不校验凭据，填一个非空占位值即可。两种方式按优先级任选：
 
 **环境变量**（推荐，设置时不落盘）
 
@@ -141,7 +149,7 @@ bundle 层只提供与机器无关的默认值，每台机器不同的值写在 
 | `pythonPath` | 本仓库下的 `.venv`，找不到则退回 PATH 上的 `python` | 装有 RDKit（及可选 SDK）的解释器；**显式给出且路径不存在时装配期直接报错** |
 | `apiKeyEnv` | `SYSTEMONE_API_KEY` | 环境变量**名**，不是 key 本身；`TYPESAFE_API_KEY` 仍是兼容名 |
 | `envFile` | 本仓库下的 `.env` | 要读的设置文件路径。只在想用非默认文件时设置 |
-| `model` | 未设（缺省 `jev-latest`） | 固定版本 ID 更稳定，见"已知限制"。**设置文件里写了 `SYSTEMONE_MODEL` 时此项不再生效**（文件优先） |
+| `model` | 未设（缺省 `jev-latest`，托管服务的模型名） | 自建时在 `.env` 里设为该服务接受的名字。固定版本 ID 更稳定，见"已知限制"。**设置文件里写了 `SYSTEMONE_MODEL` 时此项不再生效**（文件优先） |
 | `precisionPpm` | 未设 | 该部署的质量精度。**未设时枚举源拒绝运行** |
 | `requestTimeoutMs` | `60000` | 整次判定的上限（毫秒）；设置文件里的 `SYSTEMONE_RUN_TIMEOUT_MS` 优先 |
 | `maxPeaks` | `20` | state 中的峰数上限；设置文件里的 `SYSTEMONE_MAX_PEAKS` 优先 |
@@ -218,7 +226,7 @@ Node 侧的上限要**重启 DSH** 才生效。
 自建后端第一次接入前，按顺序验三件事，**不要只看"我设了变量"**：
 
 1. `verdict_doctor` —— `base_url` / `model` 已翻转，且 `model_source` / `base_url_source` 指到你期待的层；
-2. `verdict_preview <样本>` —— 不联网，确认问题数与候选数合预期（每候选 3 个问题，加上 2 个全局问题）；
+2. `verdict_preview <样本>` —— 不发请求，确认问题数与候选数合预期（每候选 3 个问题，加上 2 个全局问题）；
 3. `verdict_judge <样本>` —— 档案 `result.json` 里的 `model` 是**后端自报**的名字。
 
 ## 支持哪些输入
@@ -248,7 +256,7 @@ rank,match,reverse_match,probability,name,cas,formula,mw,library,library_id,rete
 ```
 verdict_doctor
 
-# 先看整形结果（不花钱、不触网）
+# 先看整形结果（不发请求、不写文件）
 verdict_preview  source=<峰表 CSV 或 mzML>  hitTable=<候选表 CSV>  precursorMz=300.1234
 
 # 判定，候选来自候选表
@@ -285,7 +293,7 @@ verdict_report   resultPath=<...>/output/dsh-verdict/results/<run>.result.json
 `outputDir`、`resultPath`（必需）与 `runId`。
 
 `verdict_doctor` 的参数自成一套（它只体检、不整形）：`precisionPpm`（只针对本次检查）、`outputDir`
-（换一个目录去试写）、`probeEndpoint`（`false` 则整次检查不触网）、`model`（本次检查回报的模型 ID）。
+（换一个目录去试写）、`probeEndpoint`（`false` 则跳过可达性探测）、`model`（本次检查回报的模型 ID）。
 
 **可达 ≠ 可判定。** 可达性那一项的 `facts` 记着这次探测的 `httpStatus`、所经代理（凭据已抹去）与
 本部署真正会用的传输（`transport`）。451（地区/策略拒绝）与 407（代理要凭据）判 `fail`；404 与 5xx
@@ -407,10 +415,10 @@ state 与 questions **逐片**列出，单次请求的 run 也带 `-p1`，多分
   与报告。
 - **"没枚举完"与"没有组成"是两个结果。** 撞预算返回 `BUDGET_EXCEEDED`，含义是**什么都没建立**；
   窗口里确实没有组成才返回 `NO_CANDIDATES`。前者不要读成后者。
-- **Jev 只接受文本，且请求有 token 上限。** 上游约束是单次请求 64k，其中 `state` 加最长单个问题
-  不超过 32k；本插件把这条预算**守在 30000**，超限即拒绝发送并报出 `budget_tokens`，而不是发出
-  一个必然被 API 拒绝的请求。原始质谱必须先整形才能进入请求——这是本插件所有"只回传有界摘要"
-  约定的来源。
+- **判定后端只接受文本，且请求有 token 上限。** 托管 Jev 的上游约束是单次请求 64k，其中 `state`
+  加最长单个问题不超过 32k；本插件把这条预算**守在 30000**，超限即拒绝发送并报出 `budget_tokens`，
+  而不是发出一个必然被后端拒绝的请求。原始质谱必须先整形才能进入请求——这是本插件所有
+  "只回传有界摘要"约定的来源。
 - **不做绘图与图谱识别**，与"仅文本输入"不兼容。**不替代任何确定性环节**：文件格式识别、单位换算、
   谱图读取的正确性由产生这些文件的工具负责。**不验证候选表本身是否正确**：产生候选表的那一步若
   用错了档位，候选表本身就不成立，而本插件无从得知。
@@ -418,16 +426,16 @@ state 与 questions **逐片**列出，单次请求的 run 也带 `-p1`，多分
   解析会产出一张并非仪器测量的谱图，而下游无从分辨。
 - **候选表中没有分子式的行会被保留并标注。** 此类候选算不出精确质量、RDBE 与理论同位素；丢弃它
   等于在不说明的情况下缩小候选集。
-- **模型别名会漂移。** `jev-latest` 随新版本移动，同一批数据在不同时间可能得到不同判定；按某个
-  版本调过阈值后应固定版本 ID。每次响应的 `model` 字段都会写入档案。
+- **托管服务的模型别名会漂移。** `jev-latest` 随新版本移动，同一批数据在不同时间可能得到不同判定；
+  按某个版本调过阈值后应固定版本 ID。每次响应的 `model` 字段都会写入档案。
 - **换后端会让同一批数据得到不同判定，这是预期。** 后端不同 = 模型不同、上下文窗口不同、
   `confidence` 的定义也不同（托管 Jev 是 `(n·p_max−1)/(n−1)`，自建 laya 是 1−归一化熵）。档案里
   记的 `model` 是**后端自报**的名字，跨后端的 `confidence` 不可比，两个后端上拟合的阈值不能互相搬用。
-- **`state` 可能被后端截断，而本插件目前不会提示。** 托管 Jev 的窗口远大于本插件的 30000 token
-  预算；自建后端常见窗口只有 512 或 1024 token，超出部分会被它**裁掉**，它会在自己的 `usage` 里
-  如实报出 `truncated` / `state_tokens_dropped`，但本插件**不读这两个字段**，所以报告不会提。
-  接到窗口较小的后端时，请自行把 `SYSTEMONE_MAX_PEAKS` / `SYSTEMONE_MAX_CANDIDATES_TOTAL` 调小，
-  或直接查该后端的日志与响应确认有无截断。
+- **`state` 可能被后端截断，插件会如实标注。** 托管 Jev 的窗口远大于本插件的 30000 token 预算；
+  自建后端常见窗口只有 512 或 1024 token，超出部分会被它**裁掉**，并在自己的 `usage` 里报出
+  `truncated` / `state_tokens_dropped`。这些字段会原样写进参数快照（`provider_truncation`）与报告，
+  受影响候选被标为 `provider_truncated` 与未确定。接到窗口较小的后端时，可设 `SYSTEMONE_MAX_LEN`
+  （见上文）或把 `SYSTEMONE_MAX_PEAKS` / `SYSTEMONE_MAX_CANDIDATES_TOTAL` 调小。
 - **单次请求的问题数有上限（自建后端常见 64）。** 每个候选 3 个问题、另加 2 个全局问题，所以
   `SYSTEMONE_MAX_CANDIDATES_PER_REQUEST` 超过 20 就可能被后端以 413 拒绝；超时也要相应放宽，
   因为自建后端在 CPU 上单问常达秒级。
@@ -443,5 +451,5 @@ state 与 questions **逐片**列出，单次请求的 run 也带 `-p1`，多分
   `.env`、`.env.*`、`.venv/`、`node_modules/`、`scratch/`。
 - 本插件不包含任何 NIST 文件或由库导出的数据；候选来自使用者在自己的环境中生成的候选表。
 - 判定会把样品派生文本（谱摘要、候选名称与分子式）发往**当前配置的判定后端**：默认是托管的
-  TypeSafe API，也可以指向自建的 System One 服务。数据是否允许外发取决于使用者的合规要求——
+  TypeSafe Jev 服务，也可以指向自建的 System One 服务。数据是否允许外发取决于使用者的合规要求——
   指向本地服务时，数据不出这台机器。
